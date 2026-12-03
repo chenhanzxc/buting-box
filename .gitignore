@@ -1,0 +1,39 @@
+# 依赖
+node_modules/
+
+# 构建产物
+dist/
+out/
+*.blockmap
+
+# 本地日志与运行数据
+logs/
+*.log
+.rebuild-*.log
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 浏览器登录配置（含凭据，绝不入库）
+qzone-bot-profile*/
+qzone-bot-profile-g2/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 编辑器
+.vscode/
+.idea/
+
+# 开发过程截图（含桌面/任务栏/界面调试信息，不发布）
+build/*.png
+!build/icon_source.png
+
+# 开发计划表（含本机时间与内部诊断，不发布）
+开发计划表.md
+
+# 临时备份（重建历史时用）
+_git_backup_privacy_OLD/

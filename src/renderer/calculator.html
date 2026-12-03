@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>计算器</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body {
+      position: relative;
+      font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
+      background: #f2f2f2; color: #1a1a1a; font-size: 14px;
+      display: flex; flex-direction: column; user-select: none;
+    }
+    button { font-family: inherit; }
+
+    /* 顶部工具条 */
+    .topbar {
+      height: 40px; flex: 0 0 40px; display: flex; align-items: center;
+      padding: 0 8px; gap: 8px; background: #f2f2f2;
+    }
+    .icon-btn {
+      width: 28px; height: 28px; border: 0; background: transparent;
+      color: #444; border-radius: 4px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .icon-btn:hover { background: #e6e6e6; }
+    .icon-btn svg { width: 16px; height: 16px; fill: currentColor; display: block; }
+    .mode-title { font-size: 14px; font-weight: 600; color: #1a1a1a; }
+    .topbar .spacer { flex: 1; }
+
+    /* 显示区 */
+    .display {
+      flex: 1 1 auto; min-height: 104px; background: #fff;
+      display: flex; flex-direction: column; justify-content: flex-end;
+      align-items: flex-end; padding: 10px 16px 12px; position: relative;
+    }
+    .expr {
+      width: 100%; text-align: right; min-height: 18px;
+      color: #808080; font-size: 13px; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .value {
+      width: 100%; text-align: right; font-size: 46px; font-weight: 300;
+      line-height: 1.14; white-space: nowrap; overflow: hidden;
+      font-variant-numeric: tabular-nums;
+    }
+    .mem {
+      position: absolute; left: 16px; top: 10px; font-size: 12px;
+      color: #666; visibility: hidden;
+    }
+    .mem.on { visibility: visible; }
+
+    /* 内存行：Win10 是浅灰文字按钮，不加边框 */
+    .memory {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
+      padding: 6px 10px 2px;
+    }
+    .memory button {
+      border: 0; background: transparent; color: #666;
+      height: 28px; font-size: 12px; border-radius: 3px; cursor: pointer;
+    }
+    .memory button:hover { background: #e6e6e6; color: #222; }
+    .memory button:active { background: #dcdcdc; }
+
+    /* 按键区 */
+    .keys {
+      flex: 0 0 auto; display: grid; grid-template-columns: repeat(4, 1fr);
+      gap: 5px; padding: 4px 10px 8px;
+    }
+    .keys button {
+      height: 42px; border: 1px solid #d6d6d6; border-radius: 3px;
+      background: #fff; color: #1a1a1a; cursor: pointer;
+      font-size: 18px; transition: background .1s;
+    }
+    .keys button:hover { background: #f7f7f7; }
+    .keys button:active { background: #e0e0e0; }
+    .keys button.fn { background: #fff; color: #333; font-size: 15px; }
+    .keys button.op { background: #e6e6e6; color: #111; font-size: 19px; }
+    .keys button.op:hover { background: #dcdcdc; }
+    .keys button.eq { background: #0078d4; color: #fff; border-color: #0078d4; font-size: 21px; }
+    .keys button.eq:hover { background: #006cbe; }
+    .keys button.eq:active { background: #005a9e; }
+
+    /* 历史记录面板 */
+    #history-panel {
+      position: absolute; inset: 0; z-index: 10; background: #f2f2f2;
+      display: none; flex-direction: column;
+    }
+    #history-panel.open { display: flex; }
+    .history-head {
+      height: 40px; flex: 0 0 40px; display: flex; align-items: center;
+      padding: 0 8px 0 14px; border-bottom: 1px solid #e0e0e0;
+    }
+    .history-head h3 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; }
+    #history-list { flex: 1; overflow: auto; padding: 10px 12px; }
+    .history-item {
+      background: #fff; border: 1px solid #d9d9d9; border-radius: 3px;
+      padding: 8px 10px; margin-bottom: 6px; cursor: pointer;
+    }
+    .history-item:hover { background: #f7f7f7; border-color: #b9d5ea; }
+    .history-expr {
+      color: #777; font-size: 12px; text-align: right;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .history-result {
+      color: #1a1a1a; font-size: 18px; font-weight: 300;
+      text-align: right; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .history-empty { color: #888; text-align: center; font-size: 13px; margin-top: 70px; }
+    .history-foot {
+      flex: 0 0 auto; padding: 8px 12px; border-top: 1px solid #e0e0e0; text-align: right;
+    }
+    .history-foot button {
+      border: 1px solid #d6d6d6; background: #fff; color: #333;
+      border-radius: 3px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+    }
+    .history-foot button:hover { background: #e6e6e6; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <button class="icon-btn" id="btn-menu" title="菜单">
+      <svg viewBox="0 0 16 16"><path d="M2 3h12v1.5H2zM2 7.25h12v1.5H2zM2 11.5h12V13H2z"/></svg>
+    </button>
+    <span class="mode-title">标准</span>
+    <span class="spacer"></span>
+    <button class="icon-btn" id="btn-topmost" title="始终显示在最前面">
+      <svg viewBox="0 0 16 16"><path d="M2.5 2.5h8v6h-8zM5.5 8.5h8v5h-8z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-history" title="历史记录">
+      <svg viewBox="0 0 16 16"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm.7 2.7v4.4l3 1.8-.75 1.2-3.95-2.35V4.2h1.7z"/></svg>
+    </button>
+  </div>
+
+  <div class="display">
+    <div class="mem" id="mem-ind">M</div>
+    <div class="expr" id="calc-expr"></div>
+    <div class="value" id="calc-display">0</div>
+  </div>
+
+  <div class="memory" id="memory-keys">
+    <button type="button" data-mem="MC" title="清除内存">MC</button>
+    <button type="button" data-mem="MR" title="读取内存">MR</button>
+    <button type="button" data-mem="M+" title="加到内存">M+</button>
+    <button type="button" data-mem="M−" title="从内存减去">M−</button>
+    <button type="button" data-mem="MS" title="存储到内存">MS</button>
+    <button type="button" data-mem="M∨" title="内存">M∨</button>
+  </div>
+
+  <div class="keys" id="calc-keys">
+    <button type="button" class="fn" data-value="%">%</button>
+    <button type="button" class="fn" data-value="CE">CE</button>
+    <button type="button" class="fn" data-value="C">C</button>
+    <button type="button" class="fn" data-value="⌫">⌫</button>
+
+    <button type="button" class="fn" data-value="1/x">⅟x</button>
+    <button type="button" class="fn" data-value="x²">x²</button>
+    <button type="button" class="fn" data-value="√x">²√x</button>
+    <button type="button" class="op" data-value="÷">÷</button>
+
+    <button type="button" data-value="7">7</button>
+    <button type="button" data-value="8">8</button>
+    <button type="button" data-value="9">9</button>
+    <button type="button" class="op" data-value="×">×</button>
+
+    <button type="button" data-value="4">4</button>
+    <button type="button" data-value="5">5</button>
+    <button type="button" data-value="6">6</button>
+    <button type="button" class="op" data-value="−">−</button>
+
+    <button type="button" data-value="1">1</button>
+    <button type="button" data-value="2">2</button>
+    <button type="button" data-value="3">3</button>
+    <button type="button" class="op" data-value="+">+</button>
+
+    <button type="button" data-value="±">±</button>
+    <button type="button" data-value="0">0</button>
+    <button type="button" data-value=".">.</button>
+    <button type="button" class="eq" data-value="=">=</button>
+  </div>
+
+  <div id="history-panel">
+    <div class="history-head">
+      <h3>历史记录</h3>
+      <button class="icon-btn" id="btn-history-close" title="关闭">✕</button>
+    </div>
+    <div id="history-list"></div>
+    <div class="history-foot"><button type="button" id="btn-history-clear">清空历史</button></div>
+  </div>
+
+  <script src="calculator.js"></script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>不停、的百宝箱 - 下载</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand"><span class="logo">停</span><span>不停、的百宝箱</span></div>
+      <a class="top-link" href="https://github.com/chenhanzxc/buting-box" id="repo-link" target="_blank" rel="noopener">GitHub 仓库</a>
+    </header>
+
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="tag">个人桌面工具箱</span>
+        <h1>把重复的小事，<br>交给百宝箱。</h1>
+        <p>目前内置「早睡说说」模块：每天 23:00 前后自动发一条带配图的“早睡身体好”。安装包在这里随时下载，客户端会自动检查新版本。</p>
+        <div class="hero-actions">
+          <a id="download-btn" class="btn primary" href="#">获取 Windows 安装包</a>
+          <a id="release-btn" class="btn" href="#" target="_blank" rel="noopener">查看全部版本</a>
+        </div>
+        <p class="meta" id="download-meta">正在查询最新版本...</p>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="box-icon">停</div>
+        <div class="orbit one"></div>
+        <div class="orbit two"></div>
+      </div>
+    </section>
+
+    <section class="features">
+      <article>
+        <span class="num">01</span>
+        <h2>定时早睡说说</h2>
+        <p>沿用原方案：QQ 头像快捷登录、随机延时、必应每日配图，发完即删。</p>
+      </article>
+      <article>
+        <span class="num">02</span>
+        <h2>随时下载安装</h2>
+        <p>安装包放在 GitHub Releases，页面自动指向最新版。</p>
+      </article>
+      <article>
+        <span class="num">03</span>
+        <h2>自动检查更新</h2>
+        <p>启动时静默检查，发现新版本提示你下载，不静默覆盖。</p>
+      </article>
+    </section>
+
+    <section class="section">
+      <h2>怎么用</h2>
+      <ol class="steps">
+        <li><strong>下载安装</strong><span>点击上方按钮，下载 .exe 安装包并安装。</span></li>
+        <li><strong>配置发送器</strong><span>在客户端「早睡说说」页填入原方案的启动命令，文案通过 BUTING_MESSAGE 传入。</span></li>
+        <li><strong>让它自己跑</strong><span>保持客户端在托盘运行，每天 23:00 自动发送。可随时点“立即发送一次”测试。</span></li>
+      </ol>
+    </section>
+
+    <section class="section">
+      <h2>版本记录</h2>
+      <div id="release-list" class="releases"><p class="muted">正在加载版本记录...</p></div>
+    </section>
+
+    <footer>
+      <span>不停、的百宝箱 · 个人使用</span>
+      <span>本地运行，凭据不上传</span>
+    </footer>
+  </div>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,87 @@
+* { box-sizing: border-box; }
+
+:root {
+  --bg: #f8f9fb;
+  --surface: #fff;
+  --ink: #1b2030;
+  --muted: #68708a;
+  --line: #e6e9f0;
+  --accent: #4f46e5;
+  --accent-dark: #3f37c9;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.7;
+}
+
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+
+.top { display: flex; justify-content: space-between; align-items: center; padding: 24px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.logo {
+  width: 32px; height: 32px; border-radius: 9px; background: var(--accent);
+  color: #fff; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 15px;
+}
+.top-link { color: var(--muted); text-decoration: none; font-size: 14px; }
+.top-link:hover { color: var(--accent); }
+
+.hero { display: grid; grid-template-columns: 1.1fr .9fr; gap: 40px; align-items: center; padding: 64px 0 72px; }
+.tag { display: inline-block; padding: 4px 10px; border-radius: 6px; background: #eef2ff; color: var(--accent); font-size: 12px; }
+h1 { font-size: 42px; line-height: 1.3; margin: 18px 0; font-weight: 700; letter-spacing: -.5px; }
+.hero p { color: var(--muted); max-width: 480px; }
+.hero-actions { display: flex; gap: 12px; margin-top: 28px; flex-wrap: wrap; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 12px 22px; border-radius: 10px; text-decoration: none;
+  font-size: 14px; border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+}
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.primary:hover { background: var(--accent-dark); }
+.meta { font-size: 12px; margin-top: 14px; }
+
+.hero-art { position: relative; height: 280px; display: flex; align-items: center; justify-content: center; }
+.box-icon {
+  width: 130px; height: 130px; border-radius: 32px; background: var(--accent);
+  color: #fff; font-size: 52px; display: flex; align-items: center; justify-content: center;
+  position: relative; z-index: 2;
+}
+.orbit { position: absolute; border: 1px solid var(--line); border-radius: 50%; }
+.orbit.one { width: 210px; height: 210px; }
+.orbit.two { width: 270px; height: 270px; border-style: dashed; }
+
+.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-bottom: 64px; }
+.features article { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+.num { color: var(--accent); font-size: 12px; font-weight: 600; }
+.features h2 { font-size: 16px; margin: 10px 0 8px; }
+.features p { color: var(--muted); font-size: 13px; margin: 0; }
+
+.section { margin-bottom: 64px; }
+.section h2 { font-size: 22px; margin-bottom: 20px; }
+.steps { list-style: none; padding: 0; display: grid; gap: 12px; }
+.steps li { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; }
+.steps strong { font-size: 15px; }
+.steps span { color: var(--muted); font-size: 13px; }
+
+.releases { display: grid; gap: 12px; }
+.release { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+.release-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.release-tag { font-weight: 600; }
+.release-date { color: var(--muted); font-size: 12px; }
+.release-body { color: var(--muted); font-size: 13px; white-space: pre-wrap; margin: 10px 0 0; }
+.release a { color: var(--accent); font-size: 13px; text-decoration: none; }
+.muted { color: var(--muted); }
+
+footer { border-top: 1px solid var(--line); padding: 24px 0 40px; display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 760px) {
+  .hero { grid-template-columns: 1fr; padding: 40px 0; }
+  .hero-art { display: none; }
+  h1 { font-size: 32px; }
+  .features { grid-template-columns: 1fr; }
+  footer { flex-direction: column; gap: 6px; }
+}

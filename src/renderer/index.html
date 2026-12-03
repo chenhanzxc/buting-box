@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>不停、的百宝箱</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="logo" src="logo.png" alt="不停的百宝箱">
+        <div>
+          <h1>不停、的百宝箱</h1>
+          <p id="version">版本加载中...</p>
+        </div>
+      </div>
+      <nav>
+        <p class="nav-label">工作台</p>
+        <button class="nav active" data-tab="overview"><span class="ico">◈</span>总览</button>
+        <button class="nav" data-tab="qzone"><span class="ico">◐</span>早睡说说</button>
+        <button class="nav" id="nav-calculator"><span class="ico">⊞</span>计算器</button>
+        <button class="nav" data-tab="capture"><span class="ico">✂</span>截图工具</button>
+        <button class="nav" data-tab="settings"><span class="ico">⚙</span>设置</button>
+        <button class="nav" data-tab="logs"><span class="ico">≡</span>日志</button>
+      </nav>
+      <div class="sidebar-foot">
+        <button id="theme-toggle-side" class="ghost theme-btn icon-btn" title="切换深浅主题"><span class="ico" id="theme-icon">☾</span><span id="theme-text">深色模式</span></button>
+        <button id="check-update-side" class="ghost icon-btn" title="检查更新"><span class="ico">⟳</span><span>检查更新</span></button>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section id="tab-overview" class="tab active">
+        <header class="page-head">
+          <div>
+            <h2>总览</h2>
+            <p>你的个人工具箱，正在后台安静地工作。</p>
+          </div>
+          <span id="status-pill" class="pill">状态未知</span>
+        </header>
+
+        <div class="hero" id="ov-hero">
+          <div class="hero-main">
+            <span class="hero-dot" id="hero-dot"></span>
+            <div>
+              <span class="hero-label">定时任务</span>
+              <strong id="hero-state">加载中</strong>
+            </div>
+          </div>
+          <div class="hero-stats">
+            <div><span>计划时间</span><strong id="hero-time">--:--</strong></div>
+            <div><span>发送文案</span><strong id="hero-message">--</strong></div>
+          </div>
+        </div>
+
+        <div class="grid">
+          <article class="card">
+            <div class="card-head"><span class="badge blue">模块 01</span><h3>早睡说说</h3></div>
+            <p class="desc">每天固定时间自动发送一条带配图的「早睡身体好」到 QQ 空间，延时随机。</p>
+            <dl class="meta">
+              <div><dt>计划时间</dt><dd id="ov-time">--:--</dd></div>
+              <div><dt>发送文案</dt><dd id="ov-message">--</dd></div>
+              <div><dt>运行状态</dt><dd id="ov-state">--</dd></div>
+            </dl>
+            <div class="card-actions">
+              <button id="run-now" class="primary">立即发送一次</button>
+              <button class="ghost" data-go="qzone">配置</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head"><span class="badge teal">模块 02</span><h3>下载与更新</h3></div>
+            <p class="desc">从下载站获取最新版安装包，客户端启动时自动检查新版本。</p>
+            <dl class="meta">
+              <div><dt>当前版本</dt><dd id="ov-version">--</dd></div>
+              <div><dt>检查结果</dt><dd id="ov-update">未检查</dd></div>
+            </dl>
+            <div class="card-actions">
+              <button id="open-site" class="primary">打开下载站</button>
+              <button id="check-update" class="ghost">检查更新</button>
+            </div>
+          </article>
+        </div>
+
+        <article class="card wide">
+          <h3>最近一次执行</h3>
+          <pre id="last-result" class="result">还没有执行记录。</pre>
+        </article>
+      </section>
+
+      <section id="tab-qzone" class="tab">
+        <header class="page-head">
+          <div>
+            <h2>早睡说说</h2>
+            <p>沿用原方案：Playwright 打开 QQ 空间、头像快捷登录，随机延时后发布图文说说；图片发完即删。</p>
+          </div>
+        </header>
+        <article class="card wide">
+          <label class="row">
+            <span>启用定时任务</span>
+            <input type="checkbox" id="q-enabled">
+          </label>
+          <label class="row">
+            <span>发送时间</span>
+            <input type="time" id="q-time" value="23:00">
+          </label>
+          <label class="row">
+            <span>说说文案</span>
+            <input type="text" id="q-message" value="早睡身体好">
+          </label>
+          <label class="row">
+            <span>定时随机延时</span>
+            <input type="checkbox" id="q-random" checked>
+          </label>
+          <label class="row">
+            <span>延时范围（分钟）</span>
+            <span class="range"><input type="number" id="q-delay-min" min="0" max="59" value="1"> — <input type="number" id="q-delay-max" min="0" max="59" value="59"></span>
+          </label>
+          <label class="row">
+            <span>配一张必应每日美图</span>
+            <input type="checkbox" id="q-image" checked>
+          </label>
+          <div class="divider"></div>
+          <h3>发送器（原方案）</h3>
+          <p class="hint">默认调用随客户端分发的 qzone_poster.py。若页面要求手机 QQ 授权，先点「登录一次」完成授权（5 分钟内有效），登录态会保存下来。手动测试立即发布，定时触发随机延时。</p>
+          <label class="row">
+            <span>启动命令</span>
+            <input type="text" id="q-command" placeholder="python">
+          </label>
+          <label class="row">
+            <span>命令参数</span>
+            <input type="text" id="q-args" placeholder="{SCRIPT} --post">
+          </label>
+          <label class="row">
+            <span>浏览器配置目录</span>
+            <input type="text" id="q-profile" placeholder="可选，复用已有登录态的目录">
+          </label>
+          <label class="row">
+            <span>工作目录</span>
+            <input type="text" id="q-cwd" placeholder="可选">
+          </label>
+          <div class="card-actions">
+            <button id="save-qzone" class="primary">保存设置</button>
+            <button id="login-qzone" class="ghost">登录一次</button>
+            <button id="test-qzone" class="ghost">立即测试</button>
+          </div>
+        </article>
+      </section>
+
+      <!-- 截图工具 -->
+      <section id="tab-capture" class="tab">
+        <header class="page-head">
+          <div>
+            <h2>截图工具</h2>
+            <p>支持延迟截图——点击开始后窗口自动隐藏，倒计时结束再截取，适合截取菜单、弹窗等会消失的画面。</p>
+          </div>
+        </header>
+        <article class="card wide">
+          <div class="row">
+            <span>截图模式</span>
+            <div class="theme-switch" id="capture-mode">
+              <button type="button" data-mode="rect" class="active"><span class="ico">▧</span>框选区域</button>
+              <button type="button" data-mode="full"><span class="ico">▣</span>整个屏幕</button>
+            </div>
+          </div>
+          <div class="row">
+            <span>延迟时间</span>
+            <div class="theme-switch" id="capture-delay">
+              <button type="button" data-delay="0" class="active">无延迟</button>
+              <button type="button" data-delay="3">3 秒</button>
+              <button type="button" data-delay="5">5 秒</button>
+              <button type="button" data-delay="10">10 秒</button>
+            </div>
+          </div>
+          <div class="row">
+            <span>保存位置</span>
+            <div class="path-field">
+              <input type="text" id="capture-dir" readonly placeholder="使用默认：图片 / 百宝箱截图">
+              <button type="button" id="capture-dir-pick" class="ghost">更改</button>
+              <button type="button" id="capture-dir-reset" class="ghost">默认</button>
+            </div>
+          </div>
+          <div class="save-warning" id="capture-dir-warning" hidden>
+            <span class="warn-ico">⚠</span>
+            <span>当前截图保存在 C 盘。系统盘空间紧张时建议点「更改」选一个其他磁盘的文件夹，避免长期占用 C 盘。</span>
+          </div>
+          <p class="hint">更改保存位置时会自动在所选目录下创建「百宝箱截图」子文件夹。延迟期间主窗口会隐藏，屏幕上方显示倒计时。框选模式下按住左键拖拽，松开即完成截图（不用右键）；截图会自动保存并复制到剪贴板。</p>
+          <div class="card-actions">
+            <button id="capture-start" class="primary">开始截图</button>
+          </div>
+          <pre id="capture-result" class="result" style="display:none"></pre>
+        </article>
+      </section>
+
+      <section id="tab-settings" class="tab">
+        <header class="page-head"><div><h2>设置</h2><p>其他偏好项。</p></div></header>
+        <article class="card wide">
+          <div class="row">
+            <span>外观主题</span>
+            <div class="theme-switch" id="theme-switch">
+              <button type="button" data-theme="light" class="active"><span class="ico">☀</span>浅色</button>
+              <button type="button" data-theme="dark"><span class="ico">☾</span>深色</button>
+            </div>
+          </div>
+          <label class="row"><span>开机自动启动</span><input type="checkbox" id="s-autostart"></label>
+          <label class="row"><span>启动时检查更新</span><input type="checkbox" id="s-update"></label>
+          <label class="row"><span>关闭窗口时最小化到托盘</span><input type="checkbox" id="s-tray"></label>
+          <label class="row"><span>发送后弹出通知</span><input type="checkbox" id="s-notify"></label>
+          <div class="card-actions"><button id="save-settings" class="primary">保存设置</button></div>
+        </article>
+        <article class="card wide">
+          <div class="row">
+            <span>发说说环境自检</span>
+            <div class="env-actions">
+              <button type="button" id="env-check" class="ghost">开始自检</button>
+              <button type="button" id="env-install" class="ghost">一键安装依赖</button>
+            </div>
+          </div>
+          <p class="hint">换机或重装系统后请先自检。会检查发说说脚本、Python、playwright 包、Chromium 内核和浏览器配置目录；缺什么会给出对应安装命令。</p>
+          <pre id="env-result" class="result" style="display:none"></pre>
+        </article>
+        <article class="card wide">
+          <div class="row">
+            <span>定时兜底任务</span>
+            <div class="env-actions">
+              <button type="button" id="fallback-status-btn" class="ghost">查看状态</button>
+              <button type="button" id="fallback-repair" class="ghost">重建任务</button>
+            </div>
+          </div>
+          <p class="hint">Windows 计划任务作为双保险：客户端没在运行时，到点由它补发说说；客户端正常运行时自动跳过，不会重复发送。</p>
+          <pre id="fallback-result" class="result" style="display:none"></pre>
+        </article>
+      </section>
+
+      <section id="tab-logs" class="tab">
+        <header class="page-head"><div><h2>日志</h2><p>最近的本地运行记录。</p></div><button id="refresh-logs" class="ghost">刷新</button></header>
+        <article class="card wide"><pre id="log-output" class="result">加载中...</pre></article>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>
