@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="site/icon.png" width="96" alt="不停、的百宝箱图标">
+<img src="build/icon.ico" width="96" alt="不停、的百宝箱图标">
 
 <h1>不停、的百宝箱</h1>
 
