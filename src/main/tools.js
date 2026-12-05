@@ -6,9 +6,14 @@
 const fs = require('fs');
 const path = require('path');
 const { app, dialog, shell, nativeImage } = require('electron');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const logger = require('./logger');
 const store = require('./store');
+
+// 添加工具时从系统盘根目录（此电脑）开始，避免默认落到 Downloads
+function systemRootDefault() {
+  return (process.env.SystemDrive || 'C:') + '\\';
+}
 
 // 备份对话框默认目录：优先设置页指定的目录，其次上次用过的目录，都没有则不指定
 function backupDefaultPath(fileName) {
@@ -154,6 +159,7 @@ async function pickFile(kind) {
     const isDir = kind === 'directory';
     const r = await dialog.showOpenDialog({
       title: isDir ? '选择工具文件夹' : '选择工具程序或快捷方式',
+      defaultPath: systemRootDefault(),
       properties: isDir ? ['openDirectory'] : ['openFile'],
       // 仅文件模式加过滤器：优先显示可执行程序与快捷方式，另有「所有文件」兜底。
       // 文件夹模式不能带 filters，否则 Windows 会隐藏部分目录。
@@ -172,6 +178,25 @@ async function pickFile(kind) {
   }
 }
 
+// 程序类条目固定以管理员身份启动（exe / lnk / bat / cmd 等）。
+// UAC 弹窗由用户确认；取消提权时不静默降级为普通权限。
+function runAsAdmin(p) {
+  const quoted = `'${String(p).replace(/'/g, "''")}'`;
+  const script = `Start-Process -FilePath ${quoted} -Verb RunAs`;
+  try {
+    const r = spawnSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script
+    ], { windowsHide: true, timeout: 15000, encoding: 'utf8' });
+    if (r.status !== 0) {
+      const msg = (r.stderr || r.stdout || '').trim() || `退出码 ${r.status}`;
+      return { ok: false, reason: `提权启动失败：${msg}` };
+    }
+    return { ok: true, via: 'runas' };
+  } catch (e) {
+    return { ok: false, reason: `提权启动失败：${e.message}` };
+  }
+}
+
 async function open(target) {
   const p = typeof target === 'string' ? target.trim() : '';
   if (!p) return { ok: false, reason: '这条工具没有填写路径或网址' };
@@ -187,24 +212,23 @@ async function open(target) {
 
   if (!fs.existsSync(p)) return { ok: false, reason: '找不到这个路径，请检查是否填写了完整路径' };
 
-  // 优先交给系统关联程序打开（体验最好）；某些环境下 shell.openPath 会失败，
-  // 此时直接启动可执行文件，或用资源管理器打开文件夹作为兜底。
-  try {
-    const err = await shell.openPath(p);
-    if (!err) return { ok: true, via: 'shell' };
-  } catch (e) { /* 继续尝试兜底 */ }
-
-  try {
-    let file = p;
-    let args = [];
-    if (fs.statSync(p).isDirectory()) { file = 'explorer.exe'; args = [p]; }
-    const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false });
-    child.on('error', () => {}); // 启动结果由用户直接观察，避免异步错误影响回执
-    child.unref();
-    return { ok: true, via: 'spawn' };
-  } catch (e) {
-    return { ok: false, reason: e.message };
+  if (fs.statSync(p).isDirectory()) {
+    // 文件夹用资源管理器打开，管理员权限没有意义
+    try {
+      const err = await shell.openPath(p);
+      if (!err) return { ok: true, via: 'shell' };
+    } catch (e) { /* 继续尝试兜底 */ }
+    try {
+      const child = spawn('explorer.exe', [p], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.on('error', () => {});
+      child.unref();
+      return { ok: true, via: 'spawn' };
+    } catch (e) {
+      return { ok: false, reason: e.message };
+    }
   }
+
+  return runAsAdmin(p);
 }
 
 async function exportFile(items) {
@@ -223,6 +247,33 @@ async function exportFile(items) {
     }, null, 2), 'utf8');
     return { ok: true, file: r.filePath };
   } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+// 每 7 天自动把工具清单导出到客户端安装目录，覆盖 工具清单.json。
+// 只在启动和白天定时检查时调用；时间写进设置，重启不会重置计时。
+function autoExportIfDue() {
+  const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+  try {
+    const settings = store.load();
+    const last = Date.parse(settings.lastToolExportAt || '');
+    const now = Date.now();
+    if (Number.isFinite(last) && now - last < SEVEN_DAYS) return { ok: true, skipped: true };
+    const dir = path.dirname(process.execPath);
+    const file = path.join(dir, '工具清单.json');
+    const exportedAt = new Date().toISOString();
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      exportedAt,
+      items: list()
+    }, null, 2), 'utf8');
+    const saved = store.save({ ...settings, lastToolExportAt: exportedAt });
+    if (!saved.ok) logger.warn('[百宝囊] 记录自动导出时间失败', saved.error);
+    logger.info('[百宝囊] 已自动导出工具清单：' + file);
+    return { ok: true, skipped: false, file };
+  } catch (e) {
+    logger.warn('[百宝囊] 自动导出失败', e.message);
     return { ok: false, error: e.message };
   }
 }
@@ -249,4 +300,4 @@ async function importFile() {
   }
 }
 
-module.exports = { list, saveAll, pickFile, open, exportFile, importFile, lnkTarget, nameFromPath };
+module.exports = { list, saveAll, pickFile, open, exportFile, autoExportIfDue, importFile, lnkTarget, nameFromPath };

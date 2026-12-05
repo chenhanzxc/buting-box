@@ -21,11 +21,22 @@ function getScriptPath() {
 
 // 探测可用的 Python 解释器：发说说脚本依赖 playwright，
 // 但系统里可能有多个 python（如 3.13 没装、3.12 装了）。逐个候选实测 import playwright。
-function hasPlaywright(exe, prefixArgs) {
+// 命令字符串可能带引号（Program Files 路径），统一在这里拆分成 exe + prefixArgs。
+function splitCommand(cmd) {
+  const parts = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(String(cmd || ''))) !== null) {
+    parts.push(m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]);
+  }
+  return parts;
+}
+
+function runProbe(exe, prefixArgs, code, timeout) {
   try {
-    const r = spawnSync(exe, [...(prefixArgs || []), '-c', 'import playwright'], {
+    const r = spawnSync(exe, [...(prefixArgs || []), '-c', code], {
       windowsHide: true,
-      timeout: 10000
+      timeout: timeout || 6000
     });
     return r.status === 0;
   } catch (e) {
@@ -33,43 +44,94 @@ function hasPlaywright(exe, prefixArgs) {
   }
 }
 
-function listPythonCandidates(preferred) {
-  const candidates = [];
-  const fromSettings = preferred || (config.defaultSettings.sender && config.defaultSettings.sender.command) || 'python';
-  candidates.push(fromSettings, 'python', 'python3', 'py -3');
-  const local = process.env.LOCALAPPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '');
-  if (local) {
-    const base = path.join(local, 'Programs', 'Python');
-    try {
-      if (fs.existsSync(base)) {
-        for (const dir of fs.readdirSync(base).sort().reverse()) {
-          candidates.push(path.join(base, dir, 'python.exe'));
-        }
-      }
-    } catch (e) { /* ignore */ }
-    candidates.push(path.join(local, 'Programs', 'Python', 'Python312', 'python.exe'));
-  }
-  const seen = new Set();
-  return candidates.filter((cmd) => {
-    if (!cmd || seen.has(cmd)) return false;
-    seen.add(cmd);
-    return true;
-  });
+function canRunPython(exe, prefixArgs) {
+  return runProbe(exe, prefixArgs, 'import sys; print(sys.version_info[0])', 6000);
 }
 
-function resolvePython(preferred) {
-  for (const cmd of listPythonCandidates(preferred)) {
-    const parts = cmd.split(/\s+/);
+function hasPlaywright(exe, prefixArgs) {
+  return runProbe(exe, prefixArgs, 'import playwright; print(1)', 10000);
+}
+
+function whereExecutables(name) {
+  const found = [];
+  try {
+    const r = spawnSync('where.exe', [name], { encoding: 'utf8', windowsHide: true, timeout: 6000 });
+    if (r.status === 0 && r.stdout) {
+      for (const line of r.stdout.split(/\r?\n/)) {
+        const p = line.trim();
+        if (p && fs.existsSync(p)) found.push(p);
+      }
+    }
+  } catch (e) { /* where.exe 不存在时忽略 */ }
+  return found;
+}
+
+function listPythonCandidates(preferred) {
+  const candidates = [];
+  const seen = new Set();
+  const push = (cmd) => {
+    if (!cmd || seen.has(cmd)) return;
+    seen.add(cmd);
+    candidates.push(cmd);
+  };
+
+  push(preferred);
+  push(process.env.PYTHON);
+  if (process.env.PYTHONHOME) push(path.join(process.env.PYTHONHOME, 'python.exe'));
+  push('python');
+  push('python3');
+  push('py -3');
+  push('py');
+  whereExecutables('python').forEach(push);
+
+  const local = process.env.LOCALAPPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '');
+  const roots = [];
+  if (local) {
+    roots.push(path.join(local, 'Programs', 'Python'));
+    roots.push(path.join(local, 'Microsoft', 'WindowsApps'));
+  }
+  for (const key of ['ProgramFiles', 'ProgramFiles(x86)']) {
+    if (process.env[key]) roots.push(process.env[key]);
+  }
+
+  for (const base of roots) {
+    if (/WindowsApps$/i.test(base)) {
+      push(path.join(base, 'python.exe'));
+      continue;
+    }
+    try {
+      if (!fs.existsSync(base)) continue;
+      for (const dir of fs.readdirSync(base).sort().reverse()) {
+        if (!/^Python/i.test(dir)) continue;
+        push(path.join(base, dir, 'python.exe'));
+      }
+    } catch (e) { /* ignore */ }
+  }
+  return candidates;
+}
+
+// requirePlaywright=true：只返回已装 playwright 的解释器（发说说/截图抓屏用）。
+// requirePlaywright=false：返回任意可执行的 Python（一键安装依赖用，允许装到新解释器里）。
+function resolvePython(preferred, requirePlaywright = true) {
+  let firstRunnable = '';
+  for (const cmd of listPythonCandidates(preferred).slice(0, 30)) {
+    const parts = splitCommand(cmd);
+    if (!parts.length) continue;
+    if (!canRunPython(parts[0], parts.slice(1))) continue;
+    if (!firstRunnable) firstRunnable = cmd;
+    if (!requirePlaywright) return firstRunnable;
     if (hasPlaywright(parts[0], parts.slice(1))) {
       logger.info(`选用带 playwright 的 Python: ${cmd}`);
       return cmd;
     }
   }
-  return 'python';
+  if (!requirePlaywright) return firstRunnable;
+  logger.warn('未找到已安装 playwright 的 Python 解释器');
+  return '';
 }
 
 function runPythonCode(cmd, code, timeout, extraEnv) {
-  const parts = cmd.split(/\s+/);
+  const parts = splitCommand(cmd);
   try {
     const r = spawnSync(parts[0], [...parts.slice(1), '-c', code], {
       windowsHide: true,
@@ -89,7 +151,10 @@ function runPythonCode(cmd, code, timeout, extraEnv) {
 }
 
 function quoteCommand(cmd) {
-  return /\s/.test(cmd) && !/^\S+\s+-/.test(cmd) ? `"${cmd}"` : cmd;
+  const s = String(cmd || '').trim();
+  if (!s) return s;
+  if (/^".*"$/.test(s)) return s;
+  return /\s/.test(s) && !/^\S+\s+-/.test(s) ? `"${s}"` : s;
 }
 
 function playwrightBrowsersRoots() {
@@ -185,10 +250,17 @@ function checkEnvironment(settings) {
 
 function installDependencies(settings) {
   const preferred = settings && settings.sender && settings.sender.command;
-  const selected = resolvePython(preferred);
+  // 优先用已装 playwright 的解释器；没有就退而求其次找一个能执行的 Python 来装依赖。
+  const selected = resolvePython(preferred, true) || resolvePython(preferred, false);
   const root = existingPlaywrightRoot();
   const installEnv = root ? { PLAYWRIGHT_BROWSERS_PATH: root } : undefined;
   const steps = [];
+  if (!selected) {
+    const msg = '未找到可用的 Python 解释器。请安装 Python 3.12（安装时勾选 Add Python to PATH），然后重新打开百宝箱再试。';
+    steps.push({ label: '查找 Python', ok: false, output: msg });
+    logger.warn('[依赖安装] ' + msg);
+    return { ok: false, selected: '', steps, reason: msg };
+  }
   const run = (label, code, timeout) => {
     const r = runPythonCode(selected, code, timeout, installEnv);
     steps.push({ label, ok: r.ok, output: (r.stdout || r.stderr || r.error || '').slice(0, 1200) });
@@ -257,10 +329,12 @@ function runCommand(settings, args, timeoutMs, label) {
   const env = buildEnv(settings);
   // 优先用配置里的解释器，但它若没装 playwright 就自动改用系统里带 playwright 的那个
   const pythonCmd = resolvePython(sender.command);
+  if (!pythonCmd) {
+    logger.warn(`${label} 未找到已安装 playwright 的 Python`);
+    return Promise.resolve({ ok: false, reason: '未找到已安装 playwright 的 Python。请先在「早睡说说 → 环境自检」按提示安装 Python 和依赖。' });
+  }
   // shell:true 下带空格的可执行文件路径要加引号，保证命令能正确执行
-  const spawnCmd = /\s/.test(pythonCmd) && !/^\S+\s+-/.test(pythonCmd)
-    ? `"${pythonCmd}"`
-    : pythonCmd;
+  const spawnCmd = quoteCommand(pythonCmd);
   logger.info(`${label} command=${pythonCmd} args=${args.join(' ')}`);
 
   return new Promise((resolve) => {

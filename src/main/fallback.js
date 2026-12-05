@@ -57,6 +57,13 @@ function remove() {
 
 // 注册或更新兜底任务。settings.enabled=false 时禁用任务但不删除，
 // 这样重新开启后无需重建，且任务始终存在便于排查。
+function quoteCmd(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s) return s;
+  if (/^".*"$/.test(s)) return s;
+  return /\s/.test(s) && !/^\S+\s+-/.test(s) ? `"${s}"` : s;
+}
+
 function sync(settings) {
   if (process.platform !== 'win32') return { ok: false, reason: '仅支持 Windows' };
 
@@ -65,7 +72,12 @@ function sync(settings) {
 
   const time = isValidTime(settings.time) ? settings.time : '23:00';
   const python = qzone.resolvePython(settings && settings.sender && settings.sender.command);
-  const tr = `"${python}" "${wrapper}"`;
+  if (!python) {
+    const reason = '未找到已安装 playwright 的 Python，兜底任务暂未注册';
+    logger.warn('[兜底任务] ' + reason);
+    return { ok: false, reason };
+  }
+  const tr = `${quoteCmd(python)} "${wrapper}"`;
 
   const create = spawnSync('schtasks', [
     '/Create', '/F', '/TN', TASK_NAME,

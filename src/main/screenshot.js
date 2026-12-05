@@ -124,9 +124,15 @@ function startGrabber() {
   if (grabberFailed) return Promise.resolve(false);
   if (grabberReady) return grabberReady;
   grabberReady = new Promise((resolve) => {
-    let pythonCmd = 'python';
-    try { pythonCmd = qzone.resolvePython(store.load().sender && store.load().sender.command); } catch (_) { /* 用默认 python */ }
-    const parts = String(pythonCmd).split(/\s+/);
+    let pythonCmd = '';
+    try { pythonCmd = qzone.resolvePython(store.load().sender && store.load().sender.command); } catch (_) { /* 下面按无解释器处理 */ }
+    if (!pythonCmd) {
+      grabberFailed = true;
+      logger.warn('[截图] 未找到带 playwright 的 Python，抓屏助手跳过，使用 Electron 抓屏');
+      resolve(false);
+      return;
+    }
+    const parts = (String(pythonCmd).match(/"[^"]+"|\S+/g) || []).map((s) => s.replace(/^"|"$/g, ''));
     const script = path.join(__dirname, '..', '..', 'tools', 'screen_grab.py');
     let child;
     try {
@@ -166,6 +172,10 @@ function startGrabber() {
       }
     });
     child.stderr.on('data', () => { /* 忽略 python 警告，避免卡住管道 */ });
+    child.on('error', (e) => {
+      logger.warn('[截图] 抓屏助手启动失败，回退 Electron 抓屏', e.message);
+      fail();
+    });
     child.on('exit', () => {
       clearTimeout(timer);
       grabber = null;

@@ -111,11 +111,11 @@ function normalizeShortcut(value) {
 
 // 可配置的全局快捷键。菜单只展示文字，避免菜单 accelerator 与全局快捷键重复触发。
 const SHORTCUT_DEFS = [
-  { key: 'clipboard', label: '剪贴板面板', setting: 'clipboardShortcut', default: 'CommandOrControl+Shift+V', run: () => toggleClipboardWindow() },
-  { key: 'calculator', label: '计算器', setting: 'calculatorShortcut', default: 'CommandOrControl+Alt+C', run: () => toggleCalculatorWindow() },
-  { key: 'capture', label: '截图工具', setting: 'captureShortcut', default: 'CommandOrControl+Alt+S', run: () => toggleCaptureShortcut() },
-  { key: 'mainWindow', label: '显示 / 隐藏主窗口', setting: 'mainWindowShortcut', default: 'CommandOrControl+Alt+H', run: () => (win && win.isVisible() ? win.hide() : showWindow()) },
-  { key: 'post', label: '立即发送说说', setting: 'postShortcut', default: 'CommandOrControl+Alt+P', run: () => { runTask(true); } }
+  { key: 'clipboard', label: '剪贴板面板', setting: 'clipboardShortcut', default: 'Alt+A', run: () => toggleClipboardWindow() },
+  { key: 'calculator', label: '计算器', setting: 'calculatorShortcut', default: 'Alt+D', run: () => toggleCalculatorWindow() },
+  { key: 'capture', label: '截图工具', setting: 'captureShortcut', default: 'Alt+S', run: () => toggleCaptureShortcut() },
+  { key: 'mainWindow', label: '显示 / 隐藏主窗口', setting: 'mainWindowShortcut', default: 'CommandOrControl+Alt+Z', run: () => (win && win.isVisible() ? win.hide() : showWindow()) },
+  { key: 'post', label: '立即发送说说', setting: 'postShortcut', default: 'CommandOrControl+Shift+Alt+P', run: () => { runTask(true); } }
 ];
 
 function desiredShortcut(def, settings) {
@@ -588,6 +588,22 @@ function pushNotice(opts) {
   return r;
 }
 
+// 百宝囊：启动后和每隔几小时检查一次，距上次导出满 7 天就写安装目录。
+function checkToolAutoExport() {
+  try {
+    const r = tools.autoExportIfDue();
+    if (r && r.ok && !r.skipped) {
+      pushNotice({
+        type: 'tools',
+        title: '工具清单已自动导出',
+        body: `已导出到安装目录：${r.file}`
+      });
+    }
+  } catch (e) {
+    logger.warn('[百宝囊] 自动导出检查失败', e.message);
+  }
+}
+
 // 广播通知变化：主窗口铃铛角标 + 消息窗口列表
 function broadcastNotifChanged() {
   const unread = (() => { try { return notifications.unreadCount(); } catch (e) { return 0; } })();
@@ -880,6 +896,9 @@ app.whenReady().then(() => {
   setupSoftwareWatch(settings.softwareWatch || 'off');
   // 新设备安装后首次启动即注册兜底任务，之后每次启动同步最新设置
   try { fallback.sync(settings); } catch (e) { logger.warn('[兜底任务] 启动同步失败:', e.message); }
+  // 百宝囊每 7 天自动导出一次（启动检查一次，运行中每 6 小时复查一次）
+  setTimeout(checkToolAutoExport, 2000);
+  setInterval(checkToolAutoExport, 6 * 60 * 60 * 1000);
   logger.info(`百宝箱启动，版本 ${config.version}`);
   // 预创建截图遮罩窗口，首次点击截图时直接进入选区，不再等待页面加载
   setTimeout(() => screenshot.prewarm(), 1200);

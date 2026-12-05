@@ -32,10 +32,10 @@ const config = {
     captureDir: '',
     captureMode: 'rect',
     captureDelay: 0,
-    clipboardShortcut: 'CommandOrControl+Shift+V',
-    calculatorShortcut: 'CommandOrControl+Alt+C',
-    captureShortcut: 'CommandOrControl+Alt+S',
-    mainWindowShortcut: 'CommandOrControl+Alt+H',
+    clipboardShortcut: 'Alt+A',
+    calculatorShortcut: 'Alt+D',
+    captureShortcut: 'Alt+S',
+    mainWindowShortcut: 'CommandOrControl+Alt+Z',
     postShortcut: 'CommandOrControl+Shift+Alt+P',
     sender: {
       command: 'python',
@@ -50,7 +50,9 @@ const config = {
     softwareWatch: 'prompt',
     // 百宝囊导入/导出备份的默认目录（空=用上次目录或系统默认）
     backupDir: '',
-    lastBackupDir: ''
+    lastBackupDir: '',
+    // 百宝囊每 7 天自动导出到安装目录的上次时间
+    lastToolExportAt: ''
   }
 };
 
