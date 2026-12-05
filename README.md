@@ -1,10 +1,28 @@
-# 不停、的百宝箱
+<div align="center">
 
-个人桌面工具箱（Windows x64，Electron）。托盘常驻、本地运行，所有用户数据只保存在本机。
+<img src="site/icon.png" width="96" alt="不停、的百宝箱图标">
 
-- 下载站：https://chenhanzxc.github.io/buting-box/
-- GitHub Releases：https://github.com/chenhanzxc/buting-box/releases
-- 当前版本：`0.2.0`（安装包 `ButingBox-0.2.0-setup.exe`，未签名，首次运行 Windows 可能提示“未知发布者”）
+<h1>不停、的百宝箱</h1>
+
+<p><strong>江湖七宝所制，轻巧灵便，却能装入大量物品的传说中的名贵行囊。</strong></p>
+
+<p>个人桌面工具箱（Windows x64，Electron）。托盘常驻、本地运行，所有用户数据只保存在本机。</p>
+
+<p>
+  <a href="https://github.com/chenhanzxc/buting-box/releases/latest"><img src="https://img.shields.io/badge/version-0.2.0-4f46e5?style=flat-square" alt="version 0.2.0"></a>
+  <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&amp;logo=windows" alt="Windows 10/11 x64"></a>
+  <a href="#数据与隐私"><img src="https://img.shields.io/badge/local--first-yes-2e7d32?style=flat-square" alt="local first"></a>
+  <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Pages-online-4f46e5?style=flat-square" alt="GitHub Pages online"></a>
+</p>
+
+<p>
+  <a href="https://chenhanzxc.github.io/buting-box/">下载站</a> ·
+  <a href="https://github.com/chenhanzxc/buting-box/releases">GitHub Releases</a>
+</p>
+
+<hr>
+
+</div>
 
 ## 功能
 
@@ -61,11 +79,15 @@ python -m playwright install chromium
 - 客户端只向 GitHub Releases 检查版本，不上传本地数据。自动化操作 QQ 有账号风控风险，建议低频发送。
 - 安装包未签名，首次运行 Windows 可能提示“未知发布者”；登录凭据只保存在本机，不要放进安装包或仓库。
 
-## Windows 兜底任务
+<details>
+<summary>Windows 兜底任务</summary>
 
 计划任务 `QQZoneDailyPost`（每天 23:00）用于客户端未运行时兜底发说说。客户端启动时会自动同步任务里的程序路径和解释器；客户端在线时兜底任务会跳过，避免重复发送。
 
-## 目录结构
+</details>
+
+<details>
+<summary>目录结构</summary>
 
 ```
 buting-box/
@@ -80,10 +102,15 @@ buting-box/
 └── .github/workflows/     标签触发构建发布、站点部署
 ```
 
-## 本地开发
+</details>
+
+<details>
+<summary>本地开发</summary>
 
 ```bash
 npm install
 npm start          # 启动客户端
 npm run dist       # 构建 Windows NSIS 安装包，输出到 dist/
 ```
+
+</details>
