@@ -18,7 +18,7 @@
       <div class="hero-copy">
         <span class="tag">个人桌面工具箱</span>
         <h1>把重复的小事，<br>交给百宝箱。</h1>
-        <p>目前内置「早睡说说」模块：每天 23:00 前后自动发一条带配图的“早睡身体好”。安装包在这里随时下载，客户端会自动检查新版本。</p>
+        <p>内置早睡说说、截图、剪贴板、计算器、百宝囊（软件清单 / 新装检测 / 卸载清理）等工具。托盘常驻、本地运行，安装包在这里随时下载，客户端会自动检查新版本。</p>
         <div class="hero-actions">
           <a id="download-btn" class="btn primary" href="#">获取 Windows 安装包</a>
           <a id="release-btn" class="btn" href="#" target="_blank" rel="noopener">查看全部版本</a>
@@ -36,27 +36,55 @@
       <article>
         <span class="num">01</span>
         <h2>定时早睡说说</h2>
-        <p>沿用原方案：QQ 头像快捷登录、随机延时、必应每日配图，发完即删。</p>
+        <p>QQ 头像快捷登录，23:00 前后随机延时，必应每日配图发完即删；发送成功可选关机。</p>
       </article>
       <article>
         <span class="num">02</span>
-        <h2>随时下载安装</h2>
-        <p>安装包放在 GitHub Releases，页面自动指向最新版。</p>
+        <h2>微信式截图</h2>
+        <p>启动即默认全屏选区（不含任务栏），单击出工具条、双击完成，右键或 Esc 取消。</p>
       </article>
       <article>
         <span class="num">03</span>
-        <h2>自动检查更新</h2>
-        <p>启动时静默检查，发现新版本提示你下载，不静默覆盖。</p>
+        <h2>剪贴板历史</h2>
+        <p>文字、图片、文件统一面板，快捷键随时唤起，点击记录即可粘回原来的窗口。</p>
+      </article>
+      <article>
+        <span class="num">04</span>
+        <h2>随手计算器</h2>
+        <p>全局快捷键唤起，临时算数不用再翻别的窗口。</p>
+      </article>
+      <article>
+        <span class="num">05</span>
+        <h2>百宝囊</h2>
+        <p>本地软件清单，导入导出、新装软件提示、从清单发起卸载并清理残留。</p>
+      </article>
+      <article>
+        <span class="num">06</span>
+        <h2>顺手的细节</h2>
+        <p>浅色 / 深色 / 跟随时间自动切换，消息中心未读角标，托盘常驻，启动时静默查新版本。</p>
       </article>
     </section>
 
     <section class="section">
       <h2>怎么用</h2>
       <ol class="steps">
-        <li><strong>下载安装</strong><span>点击上方按钮，下载 .exe 安装包并安装。</span></li>
-        <li><strong>配置发送器</strong><span>在客户端「早睡说说」页填入原方案的启动命令，文案通过 BUTING_MESSAGE 传入。</span></li>
-        <li><strong>让它自己跑</strong><span>保持客户端在托盘运行，每天 23:00 自动发送。可随时点“立即发送一次”测试。</span></li>
+        <li><strong>下载安装</strong><span>点击上方按钮下载 .exe 安装包，安装后客户端驻留托盘。</span></li>
+        <li><strong>配置早睡说说</strong><span>在「早睡说说」页开启定时任务、设置时间和文案，点「登录一次」完成 QQ 授权。</span></li>
+        <li><strong>用快捷键干活</strong><span>截图、剪贴板、计算器都能全局唤起；在「百宝囊」管理已安装软件。</span></li>
+        <li><strong>让它自己跑</strong><span>保持客户端在托盘运行，每天 23:00 自动发送，也可随时手动测试。</span></li>
       </ol>
+    </section>
+
+    <section class="section">
+      <h2>快捷键</h2>
+      <div class="shortcuts">
+        <div><span>剪贴板面板</span><kbd>Ctrl + Shift + V</kbd></div>
+        <div><span>计算器</span><kbd>Ctrl + Alt + C</kbd></div>
+        <div><span>截图工具</span><kbd>Ctrl + Alt + S</kbd></div>
+        <div><span>显示 / 隐藏主窗口</span><kbd>Ctrl + Alt + H</kbd></div>
+        <div><span>立即发送说说</span><kbd>Ctrl + Alt + P</kbd></div>
+      </div>
+      <p class="muted shortcut-note">以上为默认值，均可在客户端「快捷键」页修改。截图遮罩内右键或 Esc 取消、双击完成、Enter 确认。</p>
     </section>
 
     <section class="section">
