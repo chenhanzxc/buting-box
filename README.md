@@ -59,6 +59,7 @@ python -m playwright install chromium
 - QQ 登录态保存在设置页指定的浏览器配置目录（Playwright persistent context 的 userDataDir），路径只写在本机设置里，不进仓库、不上传。
 - 截图保存在设置页指定的目录。
 - 客户端只向 GitHub Releases 检查版本，不上传本地数据。自动化操作 QQ 有账号风控风险，建议低频发送。
+- 安装包未签名，首次运行 Windows 可能提示“未知发布者”；登录凭据只保存在本机，不要放进安装包或仓库。
 
 ## Windows 兜底任务
 
@@ -86,20 +87,3 @@ npm install
 npm start          # 启动客户端
 npm run dist       # 构建 Windows NSIS 安装包，输出到 dist/
 ```
-
-## 发版流程
-
-1. 修改 `package.json` 的 `version`。
-2. 提交改动到 `main` 并推送；只改 `site/**` 时 Pages 自动重新部署。
-3. 打标签并推送，例如：
-
-```bash
-git tag v0.2.0
-git push origin main
-git push origin v0.2.0
-```
-
-4. `.github/workflows/release.yml` 在 Windows 上执行 `npm run dist`，把安装包和 `latest.yml` 上传到对应标签的 Release；下载站和客户端更新检查会自动读到最新版本。
-5. 本机代理环境可能阻断 `github.com` 的 git 操作（502）；此时需清除代理环境变量后直连推送。
-
-> 安装包未签名，首次运行 Windows 可能提示“未知发布者”。登录凭据只保存在本机，不要放进安装包或仓库。
