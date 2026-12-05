@@ -8,23 +8,17 @@
     html, body {
       margin: 0; width: 100%; height: 100%; overflow: hidden;
       user-select: none; -webkit-user-select: none; -webkit-user-drag: none; cursor: crosshair;
+      /* 微信式：全屏透明窗口，底下就是实时桌面，窗口本身不铺任何画面 */
+      background: transparent;
     }
-    /* 关键：截图本身绝不能触发浏览器原生图片拖拽，否则左键拖拉会被拖拽幽灵图劫持 */
-    /* 背景朦胧效果：整屏模糊压暗，选区内再用清晰图覆盖 */
-    #shot {
-      position: fixed; inset: 0; width: 100%; height: 100%; display: block;
-      pointer-events: none; -webkit-user-drag: none; user-select: none;
-      filter: blur(4px) brightness(.68) saturate(.9);
-      transform: scale(1.012); z-index: 1;
-    }
-    #clear-wrap {
-      position: fixed; display: none; overflow: hidden; z-index: 2;
-      pointer-events: none; -webkit-user-drag: none;
-    }
-    #shot-clear { position: absolute; max-width: none; -webkit-user-drag: none; }
-    /* 高亮选区：用四个遮罩块围出，选中区域保持原色 */
+    /* 命中层：透明窗口 alpha=0 的像素会让鼠标事件穿透到下层窗口。
+       默认全屏选区时蒙层四块都是 0 尺寸、整屏透明，必须铺一层 alpha>0 的
+       近全透明层接管鼠标（0.01 肉眼不可见），否则无法框选、光标也不是十字。
+       注意它不能是 pointer-events:none，否则事件还是会穿透到 body 之外。 */
+    #hit { position: fixed; inset: 0; z-index: 2; background: rgba(0, 0, 0, .01); cursor: crosshair; }
+    /* 高亮选区：四块蒙层围出选区，选区外轻微压暗、选区内露出实时桌面原色 */
     #mask { position: fixed; inset: 0; pointer-events: none; z-index: 3; }
-    #mask div { position: absolute; background: rgba(0, 0, 0, .16); }
+    #mask div { position: absolute; background: rgba(0, 0, 0, .35); }
     #sel {
       position: fixed; display: none; z-index: 4; border: 1.5px solid #6366f1;
       background: transparent; pointer-events: none;
@@ -48,19 +42,52 @@
       border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer;
     }
     #bar .cancel { background: #33343f; color: #e8e8ef; }
+    /* 恢复原深色工具条：仅确认/取消换成微信式勾叉图标，颜色不变 */
+    #review-bar {
+      position: fixed; display: none; z-index: 7; align-items: center; gap: 6px;
+      background: rgba(28, 29, 37, .96); border: 1px solid rgba(255,255,255,.16);
+      border-radius: 11px; padding: 6px; cursor: default;
+      box-shadow: 0 8px 30px rgba(0,0,0,.5);
+      font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
+    }
+    #review-bar button {
+      width: 32px; height: 32px; padding: 0; border: 0; border-radius: 7px;
+      color: #fff; font-size: 17px; line-height: 1; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      transition: filter .15s ease, transform .15s ease;
+    }
+    #review-bar button:hover { filter: brightness(1.12); transform: translateY(-1px); }
+    #review-bar button svg { width: 18px; height: 18px; display: block; }
+    #review-bar .redo { background: #3b3d4b; font-size: 16px; }
+    #review-bar .no { background: #ef4444; }
+    #review-bar .ok { background: #22c55e; }
+    #review-bar .tip { color: #b9bbc9; font-size: 12px; padding: 0 7px 0 3px; white-space: nowrap; }
   </style>
 </head>
 <body>
-  <img id="shot" alt="" draggable="false">
-  <div id="clear-wrap"><img id="shot-clear" alt="" draggable="false"></div>
+  <div id="hit"></div>
   <div id="mask">
     <div class="m-top"></div><div class="m-bottom"></div>
     <div class="m-left"></div><div class="m-right"></div>
   </div>
   <div id="sel"></div>
   <div id="bar">
-    <span class="tip">拖拽框选区域，松开左键即截图 · Esc 取消</span>
+    <span class="tip">拖拽框选区域，松开后可选确认或取消 · 右键 / Esc 取消</span>
     <button class="cancel" id="btn-cancel">取消</button>
+  </div>
+  <div id="review-bar">
+    <button class="redo" id="btn-redo" title="重新框选">↺</button>
+    <button class="no" id="btn-no" title="取消截图（右键 / Esc）" aria-label="取消截图">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+        <path d="M6 6l12 12"></path><path d="M18 6L6 18"></path>
+      </svg>
+    </button>
+    <button class="ok" id="btn-ok" title="确认保存（Enter）" aria-label="确认保存">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 13l4 4L19 7"></path>
+      </svg>
+    </button>
+    <span class="tip">确认保存 · Enter 确定 / 右键或 Esc 取消</span>
   </div>
   <script src="capture.js"></script>
 </body>

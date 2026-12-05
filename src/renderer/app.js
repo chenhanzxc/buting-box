@@ -1,11 +1,63 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
+// 总览页已移除「最近一次执行」，这些结果仍计算但不再写 DOM（元素不存在时静默跳过）
+const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
 let settings = null;
 let currentTheme = 'light';
+let themeMode = 'auto';
+let themeTime = '19:00';
 let captureMode = 'rect';
 let captureDelay = 0;
 let captureDefaultDir = '';
+let fitWindowTimer = null;
+let fitWindowObserver = null;
+
+// 主窗口高度只跟随左侧菜单的自然高度；右侧内容永远独立滚动
+function fitWindowToSidebar() {
+  clearTimeout(fitWindowTimer);
+  fitWindowTimer = setTimeout(() => {
+    if (!window.box || typeof window.box.fitWindowHeight !== 'function') return;
+    const sidebar = document.querySelector('.sidebar');
+    if (!sidebar) return;
+    // 侧边栏平时撑满窗口，直接读 scrollHeight 会读到当前窗口高度。
+    // 临时取消 flex 拉伸，量出菜单内容的自然高度，再恢复。
+    const oldAlign = sidebar.style.alignSelf;
+    const oldHeight = sidebar.style.height;
+    const oldOverflow = sidebar.style.overflowY;
+    sidebar.style.alignSelf = 'flex-start';
+    sidebar.style.height = 'auto';
+    sidebar.style.overflowY = 'visible';
+    void sidebar.offsetHeight;
+    const height = sidebar.scrollHeight;
+    sidebar.style.alignSelf = oldAlign;
+    sidebar.style.height = oldHeight;
+    sidebar.style.overflowY = oldOverflow;
+    void sidebar.offsetHeight;
+    window.box.fitWindowHeight(Math.ceil(height) + 4);
+  }, 60);
+}
+
+// 窗口高度不再自动跟随侧栏变化：
+// 手动拖拽调整的高度会被保留，展开/收起子菜单也不会让窗口突然变高。
+function watchSidebarHeight() { /* 已停用：避免手动调整高度后被自动收回 */ }
+
+function updateCaptureDelayNote() {
+  const el = $('capture-delay-note');
+  if (!el) return;
+  el.textContent = [0, 3, 5, 10].includes(captureDelay) ? '' : '当前自定义：' + captureDelay + ' 秒';
+}
+
+async function persistCaptureOptions() {
+  const result = await window.box.saveCaptureOptions({
+    mode: captureMode,
+    delay: captureDelay
+  });
+  if (!result || !result.ok) { toast('截图偏好保存失败'); return false; }
+  if (result.settings) settings = result.settings;
+  updateCaptureDelayNote();
+  return true;
+}
 
 function updateCaptureDirUI() {
   const configured = (settings && settings.captureDir) || '';
@@ -17,16 +69,40 @@ function updateCaptureDirUI() {
   $('capture-dir-warning').hidden = !(sysDrive && dirDrive === sysDrive);
 }
 
-function applyTheme(theme) {
+// 时间格式校验，非法值回退到 19:00
+function normalizeThemeTime(value) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(value || '').trim());
+  if (!m) return '19:00';
+  const h = Math.min(23, parseInt(m[1], 10));
+  const min = Math.min(59, parseInt(m[2], 10));
+  return String(h).padStart(2, '0') + ':' + String(min).padStart(2, '0');
+}
+
+// 按模式算出应生效的主题：auto 时到 themeTime 起为深色
+function computeTheme(mode, time) {
+  if (mode === 'light' || mode === 'dark') return mode;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(time || '').trim());
+  const start = m ? Math.min(23, parseInt(m[1], 10)) * 60 + Math.min(59, parseInt(m[2], 10)) : 19 * 60;
+  const now = new Date();
+  return now.getHours() * 60 + now.getMinutes() >= start ? 'dark' : 'light';
+}
+
+// fromMain=true 表示主题变更由主进程下发（自动切换/其它窗口手动切换），不再反向通知
+function applyTheme(theme, fromMain) {
   currentTheme = theme === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.theme = currentTheme;
   document.querySelectorAll('#theme-switch button').forEach((b) => {
-    b.classList.toggle('active', b.dataset.theme === currentTheme);
+    b.classList.toggle('active', b.dataset.theme === themeMode);
   });
+  const timeRow = $('theme-time-row');
+  if (timeRow) timeRow.hidden = themeMode !== 'auto';
   const dark = currentTheme === 'dark';
   $('theme-icon').textContent = dark ? '☀' : '☾';
   $('theme-text').textContent = dark ? '浅色模式' : '深色模式';
-  if (window.box && window.box.notifyTheme) window.box.notifyTheme(currentTheme);
+  $('theme-toggle-side').title = themeMode === 'auto'
+    ? '当前跟随时间（' + themeTime + ' 起深色），点击改为固定主题'
+    : '当前固定' + (dark ? '深色' : '浅色') + '，点击切换';
+  if (!fromMain && window.box && window.box.notifyTheme) window.box.notifyTheme(currentTheme);
 }
 
 function toast(message) {
@@ -45,6 +121,8 @@ function fillForms(s) {
   $('q-delay-min').value = s.delayMin !== undefined ? s.delayMin : 1;
   $('q-delay-max').value = s.delayMax !== undefined ? s.delayMax : 59;
   $('q-image').checked = s.withImage !== false;
+  $('q-shutdown').checked = !!s.shutdownAfterSend;
+  $('ov-shutdown').checked = !!s.shutdownAfterSend;
   $('q-command').value = (s.sender && s.sender.command) || '';
   $('q-args').value = (s.sender && s.sender.args) || '';
   $('q-profile').value = s.profileDir || '';
@@ -53,12 +131,21 @@ function fillForms(s) {
   $('s-update').checked = !!s.autoCheckUpdate;
   $('s-tray').checked = !!s.minimizeToTray;
   $('s-notify').checked = !!s.notifyOnSend;
+  $('s-backup-dir').value = s.backupDir || '';
+  themeMode = ['light', 'dark', 'auto'].includes(s.themeMode) ? s.themeMode : (s.theme === 'dark' ? 'dark' : 'light');
+  themeTime = normalizeThemeTime(s.themeTime);
+  $('s-theme-time').value = themeTime;
+  setSoftwareWatch(['off', 'prompt', 'auto'].includes(s.softwareWatch) ? s.softwareWatch : 'prompt');
+
+  captureMode = s.captureMode === 'full' ? 'full' : 'rect';
+  captureDelay = Math.min(60, Math.max(0, Number(s.captureDelay) || 0));
+  document.querySelectorAll('#capture-mode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === captureMode));
+  document.querySelectorAll('#capture-delay button').forEach((b) => b.classList.toggle('active', Number(b.dataset.delay) === captureDelay));
+  updateCaptureDelayNote();
 
   $('ov-time').textContent = s.time || '--:--';
   $('ov-message').textContent = s.message || '--';
   $('ov-state').textContent = s.enabled ? '已启用' : '已暂停';
-  $('status-pill').textContent = s.enabled ? '定时任务已启用' : '定时任务已暂停';
-  $('status-pill').classList.toggle('on', !!s.enabled);
   $('hero-state').textContent = s.enabled ? '运行中' : '已暂停';
   $('hero-time').textContent = s.time || '--:--';
   $('hero-message').textContent = s.message || '--';
@@ -76,6 +163,7 @@ function gatherQzone() {
     delayMin: Number($('q-delay-min').value) || 0,
     delayMax: Number($('q-delay-max').value) || 0,
     withImage: $('q-image').checked,
+    shutdownAfterSend: $('q-shutdown').checked,
     profileDir: $('q-profile').value.trim(),
     sender: {
       command: $('q-command').value.trim(),
@@ -89,11 +177,781 @@ function gatherSettings() {
   return {
     ...settings,
     theme: currentTheme,
+    themeMode,
+    themeTime,
     autoStart: $('s-autostart').checked,
     autoCheckUpdate: $('s-update').checked,
     minimizeToTray: $('s-tray').checked,
-    notifyOnSend: $('s-notify').checked
+    notifyOnSend: $('s-notify').checked,
+    softwareWatch: getSoftwareWatch(),
+    backupDir: $('s-backup-dir').value.trim()
   };
+}
+
+// 新装软件检测：分段按钮（与主题切换同一套视觉）
+function setSoftwareWatch(value) {
+  document.querySelectorAll('#s-software-watch button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.value === value);
+  });
+}
+function getSoftwareWatch() {
+  const active = document.querySelector('#s-software-watch button.active');
+  return active ? active.dataset.value : 'prompt';
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// 表格里工具名/用途最多显示 10 个字，超出用省略号；完整内容放 title
+function clipText(s, max) {
+  const arr = Array.from(String(s || ''));
+  return arr.length > max ? arr.slice(0, max).join('') + '…' : arr.join('');
+}
+
+function formatClipTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+async function renderClipHistory() {
+  const data = await window.box.clipboardList();
+  $('clip-enabled').checked = data.enabled !== false;
+  $('clip-list').innerHTML = data.items.length
+    ? data.items.slice(0, 8).map((it, i) => {
+        const label = it.type === 'image'
+          ? '🖼 图片' + (it.width ? ' ' + it.width + '×' + it.height : '')
+          : it.type === 'files'
+            ? '📄 ' + (it.files || []).map((f) => f.name).join('、')
+            : (it.text || '');
+        return `<div class="clip-item">
+          <div class="clip-body"><span class="clip-text">${escapeHtml(label)}</span><span class="clip-time">${escapeHtml(formatClipTime(it.at))}</span></div>
+          <div class="clip-actions"><button class="ghost" data-history-remove="${i}">删除</button></div>
+        </div>`;
+      }).join('')
+    : '<p class="empty">暂无历史记录。</p>';
+}
+
+const SHORTCUT_ITEMS = [
+  { key: 'clipboard', setting: 'clipboardShortcut', label: '剪贴板面板', desc: '打开 / 关闭右侧剪贴板竖条（再按一次关闭）', icon: '▤', default: 'CommandOrControl+Shift+V' },
+  { key: 'calculator', setting: 'calculatorShortcut', label: '计算器', desc: '打开计算器窗口（再按一次关闭）', icon: '⊞', default: 'CommandOrControl+Alt+C' },
+  { key: 'capture', setting: 'captureShortcut', label: '截图工具', desc: '按主窗口保存的延迟直接截图（取消请点截图工具条 × 或按 Esc）', icon: '✂', default: 'CommandOrControl+Alt+S' },
+  { key: 'mainWindow', setting: 'mainWindowShortcut', label: '显示 / 隐藏主窗口', desc: '在主窗口和托盘后台间切换', icon: '◈', default: 'CommandOrControl+Alt+H' },
+  { key: 'post', setting: 'postShortcut', label: '立即发送说说', desc: '手动触发一次 QQ 空间说说', icon: '◐', default: 'CommandOrControl+Shift+Alt+P' }
+];
+let recordingShortcutKey = null;
+
+function displayShortcut(acc) {
+  return String(acc || '')
+    .replace(/CommandOrControl/gi, 'Ctrl')
+    .replace(/Command/gi, 'Win')
+    .replace(/\+/g, ' + ');
+}
+
+// 把浏览器键盘事件转成 Electron accelerator，例如 Ctrl+Alt+C
+function shortcutFromEvent(e) {
+  const key = e.key;
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(key)) return '';
+  if (key === 'Escape') return null; // 取消录制
+  let main = '';
+  if (/^[a-z]$/i.test(key)) main = key.toUpperCase();
+  else if (/^[0-9]$/.test(key)) main = key;
+  else if (/^F([1-9]|1[0-2])$/i.test(key)) main = key.toUpperCase();
+  else {
+    const named = {
+      ' ': 'Space', 'Enter': 'Return', 'Tab': 'Tab', 'Backspace': 'Backspace',
+      'Delete': 'Delete', 'Insert': 'Insert', 'Home': 'Home', 'End': 'End',
+      'PageUp': 'PageUp', 'PageDown': 'PageDown',
+      'ArrowUp': 'Up', 'ArrowDown': 'Down', 'ArrowLeft': 'Left', 'ArrowRight': 'Right'
+    };
+    main = named[key] || '';
+  }
+  if (!main) return '';
+  const parts = [];
+  if (e.ctrlKey) parts.push('CommandOrControl');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+  if (e.metaKey) parts.push('Command');
+  if (!parts.length) return ''; // 必须带修饰键，避免抢普通输入
+  return parts.join('+') + '+' + main;
+}
+
+function renderShortcuts() {
+  const box = $('shortcut-list');
+  if (!box) return;
+  box.innerHTML = SHORTCUT_ITEMS.map((d) => {
+    const acc = (settings && settings[d.setting]) || d.default;
+    const recording = recordingShortcutKey === d.key;
+    return '<div class="shortcut-item' + (recording ? ' recording' : '') + '" data-key="' + d.key + '">' +
+      '<div class="shortcut-info"><span class="shortcut-ico">' + d.icon + '</span><div>' +
+      '<strong>' + escapeHtml(d.label) + '</strong><small>' + escapeHtml(d.desc) + '</small></div></div>' +
+      '<input type="text" class="shortcut-input" value="' + escapeHtml(displayShortcut(acc)) + '" readonly>' +
+      '<button class="' + (recording ? 'primary' : 'ghost') + '" data-act="record">' + (recording ? '请按组合键…' : '录制') + '</button>' +
+      '<button class="ghost" data-act="reset">恢复默认</button></div>';
+  }).join('');
+}
+
+async function applyShortcut(key, accelerator) {
+  const def = SHORTCUT_ITEMS.find((x) => x.key === key);
+  if (!def) return false;
+  const wanted = String(accelerator || '').toUpperCase();
+  const dup = SHORTCUT_ITEMS.find((x) => x.key !== key && String((settings && settings[x.setting]) || x.default).toUpperCase() === wanted);
+  if (dup) { toast('该组合键已分配给「' + dup.label + '」'); return false; }
+  const next = { ...settings, [def.setting]: accelerator };
+  const result = await window.box.saveSettings(next);
+  if (!result || !result.ok) { toast('保存失败：' + ((result && result.error) || '未知原因')); return false; }
+  settings = result.settings;
+  renderShortcuts();
+  const r = result.shortcuts && result.shortcuts[key];
+  if (r && !r.ok) { toast('快捷键未生效：' + (r.reason || '被占用')); return false; }
+  toast('快捷键已设置为 ' + displayShortcut(accelerator));
+  return true;
+}
+
+function stopShortcutRecording() {
+  recordingShortcutKey = null;
+  window.box.setShortcutRecording(false);
+  renderShortcuts();
+}
+
+function bindShortcutEvents() {
+  const box = $('shortcut-list');
+  if (!box) return;
+  box.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const row = btn.closest('.shortcut-item');
+    const key = row && row.dataset.key;
+    const def = SHORTCUT_ITEMS.find((x) => x.key === key);
+    if (!def) return;
+    if (btn.dataset.act === 'record') {
+      if (recordingShortcutKey === key) { stopShortcutRecording(); return; }
+      recordingShortcutKey = key;
+      window.box.setShortcutRecording(true);
+      renderShortcuts();
+      toast('请按下组合键，按 Esc 取消');
+    } else if (btn.dataset.act === 'reset') {
+      await applyShortcut(key, def.default);
+    }
+  });
+  document.addEventListener('keydown', async (e) => {
+    if (!recordingShortcutKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // 单独按下修饰键只是组合键的一部分，继续等待真正按键
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+    const key = recordingShortcutKey;
+    if (e.key === 'Escape') { stopShortcutRecording(); toast('已取消录制'); return; }
+    const acc = shortcutFromEvent(e);
+    if (!acc) { toast('请使用带 Ctrl / Alt / Shift 的组合键'); return; }
+    recordingShortcutKey = null;
+    renderShortcuts();
+    await applyShortcut(key, acc);
+    window.box.setShortcutRecording(false);
+  }, true);
+  renderShortcuts();
+}
+
+function bindClipboardEvents() {
+  $('clip-open').addEventListener('click', () => window.box.openClipboardWindow());
+  $('clip-enabled').addEventListener('change', async (e) => {
+    await window.box.clipboardSetEnabled(e.target.checked);
+    toast(e.target.checked ? '已开始记录剪贴板' : '已暂停记录剪贴板');
+  });
+  $('clip-clear').addEventListener('click', async () => {
+    if (!confirm('确定清空全部剪贴板历史吗？此操作不可恢复。')) return;
+    await window.box.clipboardClear();
+    await renderClipHistory();
+    toast('历史已清空');
+  });
+  document.getElementById('tab-clipboard').addEventListener('click', async (e) => {
+    const rmHistory = e.target.closest('[data-history-remove]');
+    if (rmHistory) {
+      await window.box.clipboardRemove(Number(rmHistory.dataset.historyRemove));
+      await renderClipHistory();
+      toast('记录已删除');
+    }
+  });
+}
+
+// ---------- 工具清单：本机工具软件备忘录，数据只存 userData/tools.json ----------
+let toolsData = [];
+let editingToolId = null;
+let currentToolDraftKey = 'tool-draft:new';
+const TOOL_PAGE_SIZE = 10;
+let toolPage = 1;
+let toolTotalFiltered = 0;
+let uninstallCtx = null; // { tool, entry, residue }
+const TOOL_DRAFT_FIELDS = ['name', 'category', 'purpose', 'path', 'tags', 'note', 'icon'];
+
+function toolDraftKey(id) {
+  return id ? `tool-draft:${id}` : 'tool-draft:new';
+}
+
+function readToolDraft(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function collectToolForm() {
+  const data = {};
+  TOOL_DRAFT_FIELDS.forEach((field) => {
+    data[field] = $('tf-' + field).value;
+  });
+  return data;
+}
+
+function hasToolDraft(data) {
+  return !!data && TOOL_DRAFT_FIELDS.some((field) => String(data[field] || '').trim());
+}
+
+function writeToolDraft() {
+  try {
+    localStorage.setItem(currentToolDraftKey, JSON.stringify(collectToolForm()));
+  } catch (e) { /* 草稿写入失败不影响主流程 */ }
+}
+
+function clearToolDraft(key) {
+  try { localStorage.removeItem(key); } catch (e) { /* 忽略 */ }
+}
+
+function applyToolForm(data) {
+  TOOL_DRAFT_FIELDS.forEach((field) => {
+    let value = data && data[field];
+    if (field === 'tags' && Array.isArray(value)) value = value.join(', ');
+    $('tf-' + field).value = value || '';
+  });
+  updateToolIconPreview($('tf-icon').value);
+}
+
+function updateToolIconPreview(icon) {
+  const img = $('tf-icon-preview');
+  if (!img) return;
+  if (typeof icon === 'string' && icon.startsWith('data:image/')) {
+    img.src = icon;
+    img.hidden = false;
+  } else {
+    img.removeAttribute('src');
+    img.hidden = true;
+  }
+}
+
+function toolIconHtml(t) {
+  const icon = String(t.icon || '');
+  if (icon.startsWith('data:image/')) return `<img class="tool-icon" src="${escapeHtml(icon)}" alt="">`;
+  const initial = String(t.name || '?').trim().charAt(0).toUpperCase() || '?';
+  return `<span class="tool-icon fallback">${escapeHtml(initial)}</span>`;
+}
+
+function formatUsedAt(ts) {
+  if (!ts) return '从未';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '从未';
+  return d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }) + ' ' +
+    d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+async function refreshTools() {
+  toolsData = await window.box.toolsList();
+  const cats = [...new Set(toolsData.map((t) => t.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const sel = $('tool-category');
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">全部分类</option>' + cats.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+  sel.value = cats.includes(prev) ? prev : '';
+
+  const kw = $('tool-search').value.trim().toLowerCase();
+  const cat = sel.value;
+  const shown = toolsData.filter((t) => {
+    // 只按用户可见的名称/用途/分类搜索；路径、备注、标签不参与，避免搜 l 命中路径含 l 的软件
+    const hay = [t.name, t.purpose, t.category, t.uninstalled ? '已卸载' : ''].join(' ').toLowerCase();
+    return (!cat || t.category === cat) && (!kw || hay.includes(kw));
+  }).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)); // 默认按加入百宝囊时间倒序，新加的排最前
+
+  toolTotalFiltered = shown.length;
+  $('tool-count').textContent = `共 ${toolsData.length} 个工具` + (shown.length !== toolsData.length ? `，当前显示 ${shown.length} 个` : '');
+  const totalPages = Math.max(1, Math.ceil(shown.length / TOOL_PAGE_SIZE));
+  if (toolPage > totalPages) toolPage = totalPages;
+  const start = (toolPage - 1) * TOOL_PAGE_SIZE;
+  const pageItems = shown.slice(start, start + TOOL_PAGE_SIZE);
+
+  $('tool-list').innerHTML = pageItems.length ? pageItems.map((t) => `
+    <tr data-id="${escapeHtml(t.id)}">
+      <td><div class="tt-tool">${toolIconHtml(t)}<strong class="tt-name" data-act="name" title="${escapeHtml(t.name)}（点击打开${t.path && !/^https?:\/\//i.test(t.path) ? '所在文件夹' : '网址'}）">${escapeHtml(clipText(t.name, 10))}</strong></div></td>
+      <td>${t.category ? `<span class="badge teal" title="${escapeHtml(t.category)}">${escapeHtml(clipText(t.category, 10))}</span>` : '<span class="tt-muted" title="未分类">—</span>'}</td>
+      <td>${t.purpose ? `<span title="${escapeHtml(t.purpose)}">${escapeHtml(clipText(t.purpose, 10))}</span>` : '<span class="tt-muted">未填写</span>'}</td>
+      <td><div class="tt-actions">
+        ${t.uninstalled ? `
+        <button class="ghost tiny" disabled title="该软件已卸载">已卸载</button>
+        ${(t.residue && t.residue.length) ? `<button class="ghost tiny" data-act="clean-residue" title="清理卸载后残留的文件与注册表项">清理残留</button>` : `<button class="ghost tiny danger" data-act="del">删除</button>`}` : `
+        ${t.path ? '<button class="ghost tiny" data-act="open">启动</button>' : ''}
+        <button class="ghost tiny" data-act="edit">查看/编辑</button>
+        <button class="ghost tiny danger" data-act="uninstall">卸载</button>
+        <button class="ghost tiny danger" data-act="del">删除</button>`}
+      </div></td>
+    </tr>`).join('') : `<tr><td colspan="4"><p class="empty">${toolsData.length ? '没有匹配的工具，换个关键词试试。' : '还没有工具。点「添加工具」记下第一个吧。'}</p></td></tr>`;
+
+  $('tool-pagination').innerHTML = `
+    <span class="pg-info">共 ${shown.length} 条 · 第 ${toolPage}/${totalPages} 页 · 每页 ${TOOL_PAGE_SIZE} 条</span>
+    <button class="ghost tiny" data-pg="first" ${toolPage <= 1 ? 'disabled' : ''}>首页</button>
+    <button class="ghost tiny" data-pg="prev" ${toolPage <= 1 ? 'disabled' : ''}>上一页</button>
+    <span class="pg-page">${toolPage} / ${totalPages}</span>
+    <button class="ghost tiny" data-pg="next" ${toolPage >= totalPages ? 'disabled' : ''}>下一页</button>
+    <button class="ghost tiny" data-pg="last" ${toolPage >= totalPages ? 'disabled' : ''}>末页</button>`;
+
+  // 总览页已移除百宝囊概览卡片，这里不再更新对应 DOM
+}
+
+// ---------- 百宝囊：卸载 + 残留清理 ----------
+function closeUninstall() {
+  $('uninstall-modal').hidden = true;
+  uninstallCtx = null;
+}
+
+function renderUninstallInfo() {
+  if (!uninstallCtx) return;
+  const { tool, entry, residue, cleanupOnly } = uninstallCtx;
+  const e = entry || {};
+  $('uninstall-title').textContent = (cleanupOnly ? '清理残留：' : '卸载：') + tool.name;
+  if (cleanupOnly) {
+    $('uninstall-body').innerHTML = `
+      <div class="uninstall-info">
+        <div class="ui-row"><span class="ui-key">工具名称</span><span class="ui-val">${escapeHtml(tool.name)}</span></div>
+        <div class="ui-row"><span class="ui-key">当前状态</span><span class="ui-val">已卸载</span></div>
+        <div class="ui-row"><span class="ui-key">残留项</span><span class="ui-val">${residue.length} 项</span></div>
+      </div>
+      <p class="uninstall-hint">检测到软件已卸载，下面是自动扫描到的残留。勾选后清理：文件/快捷方式移到回收站，注册表项直接删除。全部清理成功后，这条记录会自动从百宝囊移除。</p>
+      <div id="residue-area">${renderResidueList(residue)}</div>`;
+  } else {
+    $('uninstall-body').innerHTML = entry ? `
+      <div class="uninstall-info">
+        <div class="ui-row"><span class="ui-key">卸载方式</span><span class="ui-val">${e.viaFile ? '调用安装目录内的卸载器' : '调用软件自带的官方卸载器'}</span></div>
+        <div class="ui-row"><span class="ui-key">软件名称</span><span class="ui-val">${escapeHtml(e.name || tool.name)}</span></div>
+        ${e.version ? `<div class="ui-row"><span class="ui-key">版本</span><span class="ui-val">${escapeHtml(e.version)}</span></div>` : ''}
+        ${e.publisher ? `<div class="ui-row"><span class="ui-key">发布者</span><span class="ui-val">${escapeHtml(e.publisher)}</span></div>` : ''}
+        ${e.location ? `<div class="ui-row"><span class="ui-key">安装目录</span><span class="ui-val">${escapeHtml(e.location)}</span></div>` : ''}
+      </div>
+      <p class="uninstall-hint">点击「调用官方卸载器」后会启动软件自己的卸载程序，请按它的提示完成卸载。卸载完成后会自动扫描残留：无残留会自动从百宝囊移除记录；有残留可在列表里点「清理残留」。</p>` : `
+      <div class="uninstall-info">
+        <div class="ui-row"><span class="ui-key">工具名称</span><span class="ui-val">${escapeHtml(tool.name)}</span></div>
+        <div class="ui-row"><span class="ui-key">路径</span><span class="ui-val">${escapeHtml(tool.path || '未填写')}</span></div>
+      </div>
+      <p class="uninstall-hint">这是绿色软件或没有写入官方卸载信息，我不能安全地替你删除文件。你可以打开它所在的文件夹自行卸载。</p>
+      <div class="card-actions">
+        ${tool.path && !/^https?:\/\//i.test(tool.path) ? '<button class="ghost" data-green="folder">打开所在文件夹</button>' : ''}
+      </div>`;
+  }
+  $('uninstall-start').disabled = !!cleanupOnly || !entry;
+  $('uninstall-start').hidden = !!cleanupOnly || !entry;
+  $('uninstall-clean').disabled = !residue || !residue.length;
+  $('uninstall-clean').hidden = !residue || !residue.length;
+}
+
+function renderResidueList(list) {
+  if (!list.length) return '<p class="hint">未发现残留，干干净净。</p>';
+  return `<div class="residue-list">${list.map((r, i) => `
+    <label class="residue-item">
+      <input type="checkbox" data-ri="${i}" ${r.selected ? 'checked' : ''}>
+      <span class="ri-body"><span class="ri-desc">${escapeHtml(r.desc)}</span><div class="ri-path">${escapeHtml(r.path)}</div></span>
+      <span class="residue-tag">${r.kind === 'registry' ? '注册表' : (r.kind === 'folder' ? '文件夹' : '文件')}</span>
+    </label>`).join('')}</div>`;
+}
+
+async function openUninstall(tool, cleanupOnly = false) {
+  if (cleanupOnly) {
+    // 已卸载、有残留：直接复用面板，预填扫描时保存的清单，不再找卸载器
+    uninstallCtx = { tool, entry: null, residue: Array.isArray(tool.residue) ? tool.residue : [], cleanupOnly: true };
+    renderUninstallInfo();
+    $('uninstall-status').hidden = true;
+    $('uninstall-modal').hidden = false;
+    return;
+  }
+  const r = await window.box.toolsUninstallFind(tool);
+  uninstallCtx = { tool, entry: r.ok ? r.entry : null, residue: null, cleanupOnly: false };
+  renderUninstallInfo();
+  $('uninstall-status').hidden = true;
+  $('uninstall-modal').hidden = false;
+  if (!r.ok) toast(r.reason || '未找到官方卸载器');
+}
+
+async function cleanResidue() {
+  if (!uninstallCtx || !uninstallCtx.residue) return;
+  const chosen = [];
+  const rest = [];
+  uninstallCtx.residue.forEach((r, i) => {
+    const cb = $('uninstall-body').querySelector(`input[data-ri="${i}"]`);
+    (cb ? cb.checked : r.selected !== false ? true : false) ? chosen.push(r) : rest.push(r);
+  });
+  if (!chosen.length) { toast('请先勾选要清理的残留'); return; }
+  const r = await window.box.toolsResidueClean(chosen);
+  if (!r.ok) { toast('清理失败：' + (r.error || '未知原因')); return; }
+  const failedPaths = new Set((r.failed || []).map((f) => String(f.path || '').toLowerCase()));
+  const stillFailed = chosen.filter((it) => failedPaths.has(String(it.path || '').toLowerCase()));
+  const leftovers = rest.concat(stillFailed);
+  const done = (r.recycled || []).length + (r.registryRemoved || []).length;
+  toast(`已清理 ${done} 项${failedPaths.size ? `，失败 ${failedPaths.size} 项` : ''}`);
+
+  if (uninstallCtx.cleanupOnly) {
+    const tool = uninstallCtx.tool;
+    if (!leftovers.length) {
+      // 全部清理成功：从百宝囊自动移除这条记录
+      const saved = await window.box.toolsSave(toolsData.filter((x) => x.id !== tool.id));
+      if (!saved.ok) { toast('自动移除记录失败：' + (saved.error || '未知原因')); return; }
+      toolsData = saved.items;
+      clearToolDraft(toolDraftKey(tool.id));
+      closeUninstall();
+      await refreshTools();
+      toast('残留已清理干净，记录已从百宝囊移除');
+    } else {
+      // 部分失败：保留记录并更新剩余清单，方便下次继续清理
+      uninstallCtx.residue = leftovers;
+      const updated = toolsData.map((x) => x.id === tool.id ? { ...x, residue: leftovers } : x);
+      const saved = await window.box.toolsSave(updated);
+      if (saved.ok) { toolsData = saved.items; await refreshTools(); }
+      renderUninstallInfo();
+      toast(`还有 ${leftovers.length} 项残留待清理，记录已保留`);
+    }
+    return;
+  }
+}
+
+function openToolForm(id) {
+  editingToolId = id || null;
+  currentToolDraftKey = toolDraftKey(editingToolId);
+  const t = id ? toolsData.find((x) => x.id === id) : null;
+  const draft = readToolDraft(currentToolDraftKey);
+  const restored = hasToolDraft(draft);
+  $('tool-modal-title').textContent = t ? '查看 / 编辑工具' : '添加工具';
+  // 编辑态：顶部只读详情（路径、加入时间、使用次数）默认折叠，点「查看详情」展开
+  const wrap = $('tool-detail-wrap');
+  const info = $('tool-detail-info');
+  if (t) {
+    wrap.hidden = false;
+    info.hidden = true;
+    $('tool-detail-toggle').setAttribute('aria-expanded', 'false');
+    info.innerHTML = `
+      <div class="tdi-row"><span class="tdi-key">路径 / 网址</span><span class="tdi-val">${t.path ? escapeHtml(t.path) : '未填写'}</span></div>
+      <div class="tdi-row"><span class="tdi-key">加入时间</span><span class="tdi-val">${formatUsedAt(t.addedAt)}</span></div>
+      <div class="tdi-row"><span class="tdi-key">使用次数</span><span class="tdi-val">${t.uses || 0} 次 · 最近 ${formatUsedAt(t.usedAt)}</span></div>`;
+  } else {
+    wrap.hidden = true;
+    info.hidden = true;
+    info.innerHTML = '';
+  }
+  applyToolForm(restored ? { ...(t || {}), ...draft } : (t || {}));
+  $('tool-draft-note').hidden = !restored;
+  $('tool-modal').querySelector('.modal-box').classList.remove('detail-open');
+  $('tool-modal').hidden = false;
+  setTimeout(() => (t ? $('tf-name') : $('tf-pick')).focus(), 0);
+}
+
+// 选择文件/文件夹后统一的回填逻辑
+function applyPickedTool(r) {
+  if (!r) return;
+  if (!r.ok) {
+    if (!r.canceled) toast('选择失败：' + (r.error || '未知原因'));
+    return;
+  }
+  $('tf-path').value = r.path || '';
+  if (r.name) $('tf-name').value = r.name;
+  $('tf-icon').value = r.icon || '';
+  updateToolIconPreview(r.icon || '');
+  writeToolDraft();
+  toast('已自动填写路径、名称和图标');
+}
+
+function closeToolForm() {
+  $('tool-modal').hidden = true;
+  editingToolId = null;
+}
+
+async function saveToolForm() {
+  const data = collectToolForm();
+  const name = data.name.trim();
+  if (!name) { toast('请填写工具名称'); $('tf-name').focus(); return; }
+  const purpose = data.purpose.trim();
+  if (!purpose) { toast('请填写用途说明'); $('tf-purpose').focus(); return; }
+  const old = editingToolId ? toolsData.find((x) => x.id === editingToolId) : null;
+  const icon = String(data.icon || '').startsWith('data:image/') ? data.icon : '';
+  const item = {
+    id: old ? old.id : ('t_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)),
+    name,
+    category: data.category.trim(),
+    purpose,
+    path: data.path.trim(),
+    tags: data.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+    note: data.note.trim(),
+    icon,
+    addedAt: old ? old.addedAt : Date.now(),
+    usedAt: old ? old.usedAt : 0,
+    uses: old ? old.uses : 0
+  };
+  const next = old ? toolsData.map((x) => (x.id === old.id ? item : x)) : [...toolsData, item];
+  const r = await window.box.toolsSave(next);
+  if (!r.ok) { toast('保存失败：' + r.error); return; }
+  clearToolDraft(currentToolDraftKey);
+  toolsData = r.items;
+  closeToolForm();
+  await refreshTools();
+  toast(old ? '工具已更新' : '工具已添加');
+}
+
+function bindToolEvents() {
+  $('tool-add').addEventListener('click', () => openToolForm());
+  $('tool-scan').addEventListener('click', async () => {
+    const btn = $('tool-scan');
+    btn.disabled = true; btn.textContent = '扫描中…';
+    try {
+      const r = await window.box.softwareCheck();
+      if (!r || !r.ok) { toast('扫描失败：' + ((r && r.error) || '未知原因')); return; }
+      if (r.firstRun) { toast(`已建立基线，记录 ${r.count} 个现有软件；下次起会提示新装的`); return; }
+      const list = r.isNew || [];
+      if (!list.length) { toast(r.reason || '没有检测到新安装的软件'); return; }
+      if (r.added !== undefined) { await refreshTools(); toast(`已自动收录 ${r.added} 个软件`); return; }
+      pendingSoftware = list;
+      renderPendingSoftware();
+      toast(`检测到 ${list.length} 个新软件，请在上方勾选添加`);
+    } catch (e) {
+      toast('扫描异常：' + e.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '扫描新软件';
+    }
+  });
+  $('tool-search').addEventListener('input', () => { toolPage = 1; refreshTools(); });
+  $('tool-category').addEventListener('change', () => { toolPage = 1; refreshTools(); });
+  $('tool-pagination').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-pg]');
+    if (!btn || btn.disabled) return;
+    const total = Math.max(1, Math.ceil(toolTotalFiltered / TOOL_PAGE_SIZE));
+    const act = btn.dataset.pg;
+    if (act === 'first') toolPage = 1;
+    else if (act === 'prev') toolPage = Math.max(1, toolPage - 1);
+    else if (act === 'next') toolPage = Math.min(total, toolPage + 1);
+    else if (act === 'last') toolPage = total;
+    refreshTools();
+  });
+  $('uninstall-close').addEventListener('click', closeUninstall);
+  $('uninstall-cancel').addEventListener('click', closeUninstall);
+  $('uninstall-start').addEventListener('click', async () => {
+    if (!uninstallCtx || !uninstallCtx.entry) return;
+    const r = await window.box.toolsUninstallRun({ entry: uninstallCtx.entry, tool: uninstallCtx.tool });
+    if (!r.ok) { toast('启动卸载器失败：' + (r.reason || '未知原因')); return; }
+    $('uninstall-status').hidden = false;
+    toast('官方卸载器已启动，请按提示完成卸载；卸载完成后会自动扫描残留');
+  });
+  $('uninstall-clean').addEventListener('click', cleanResidue);
+  $('uninstall-body').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-green]');
+    if (!btn || !uninstallCtx) return;
+    const t = uninstallCtx.tool;
+    if (btn.dataset.green === 'folder') {
+      const r = await window.box.openContainingFolder(t.path);
+      if (r && !r.ok) toast('打开失败：' + (r.reason || '未知原因'));
+    }
+  });
+  $('tool-modal-close').addEventListener('click', closeToolForm);
+  $('tf-cancel').addEventListener('click', closeToolForm);
+  $('tf-save').addEventListener('click', saveToolForm);
+  $('tool-detail-toggle').addEventListener('click', () => {
+    const info = $('tool-detail-info');
+    const open = info.hidden;
+    info.hidden = !open;
+    $('tool-detail-toggle').setAttribute('aria-expanded', String(open));
+    // 展开详情后内容变高，才允许弹窗滚动；折叠态保持无滚动条
+    $('tool-modal').querySelector('.modal-box').classList.toggle('detail-open', open);
+  });
+  // 点击遮罩不再关闭弹窗，避免误点到主窗口时丢失正在填写的内容；只保留 ×/取消/Esc 关闭
+  $('tool-modal').querySelector('.modal-box').addEventListener('input', (e) => {
+    if (e.target.matches('input[type="text"], textarea')) writeToolDraft();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('tool-modal').hidden) closeToolForm();
+  });
+
+  $('tf-reset-draft').addEventListener('click', () => {
+    const editingId = editingToolId;
+    clearToolDraft(currentToolDraftKey);
+    openToolForm(editingId);
+    toast('草稿已清空');
+  });
+
+  $('tf-pick').addEventListener('click', async () => {
+    applyPickedTool(await window.box.toolsPickFile('file'));
+  });
+  $('tf-pick-dir').addEventListener('click', async () => {
+    applyPickedTool(await window.box.toolsPickFile('directory'));
+  });
+  $('tool-export').addEventListener('click', async () => {
+    const r = await window.box.toolsExport(toolsData);
+    if (r && r.ok) toast('已导出到：' + r.file);
+    else if (r && !r.canceled) toast('导出失败：' + (r.error || '未知原因'));
+  });
+  $('tool-import').addEventListener('click', async () => {
+    const r = await window.box.toolsImport();
+    if (!r || !r.ok) {
+      if (r && !r.canceled) toast('导入失败：' + (r.error || '未知原因'));
+      return;
+    }
+    const known = new Set(toolsData.map((t) => t.id));
+    const added = r.items.filter((t) => !known.has(t.id));
+    if (!added.length) { toast('没有新工具需要导入'); return; }
+    const saved = await window.box.toolsSave([...toolsData, ...added]);
+    if (!saved.ok) { toast('导入保存失败：' + saved.error); return; }
+    toolsData = saved.items;
+    await refreshTools();
+    toast(`已导入 ${added.length} 个工具`);
+  });
+
+  $('tool-list').addEventListener('click', async (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const item = el.closest('tr');
+    const t = toolsData.find((x) => x.id === (item && item.dataset.id));
+    if (!t) return;
+    const act = el.dataset.act;
+    if (act === 'name') {
+      const p = String(t.path || '').trim();
+      if (/^https?:\/\//i.test(p)) {
+        const r = await window.box.openExternal(p);
+        if (r && !r.ok) toast('打开网址失败：' + (r.reason || '未知原因'));
+      } else if (p) {
+        const r = await window.box.openContainingFolder(p);
+        if (r && !r.ok) toast('打开失败：' + (r.reason || '未知原因'));
+      } else {
+        toast('这个工具没有填写路径或网址');
+      }
+      return;
+    }
+    if (act === 'edit') { openToolForm(t.id); return; }
+    if (act === 'uninstall') { openUninstall(t); return; }
+    if (act === 'clean-residue') { openUninstall(t, true); return; }
+    if (act === 'del') {
+      if (!confirm(`确定从百宝囊删除「${t.name}」这条记录吗？\n\n只会移除清单里的记录，不会删除电脑上的软件文件。`)) return;
+      const r = await window.box.toolsSave(toolsData.filter((x) => x.id !== t.id));
+      if (!r.ok) { toast('删除失败：' + r.error); return; }
+      clearToolDraft(toolDraftKey(t.id));
+      toolsData = r.items;
+      await refreshTools();
+      toast('已删除');
+      return;
+    }
+    if (act === 'open') {
+      const r = await window.box.toolsOpen(t.path);
+      if (!r.ok) { toast('打开失败：' + (r.reason || '未知原因')); return; }
+      t.uses = (t.uses || 0) + 1;
+      t.usedAt = Date.now();
+      const saved = await window.box.toolsSave(toolsData);
+      if (saved.ok) { toolsData = saved.items; await refreshTools(); }
+      toast('已打开 ' + t.name);
+    }
+  });
+}
+
+// ---------- 新装软件：待确认列表（提示模式的落地点） ----------
+let pendingSoftware = [];
+
+function renderPendingSoftware() {
+  const box = $('software-pending');
+  if (!box) return;
+  box.hidden = !pendingSoftware.length;
+  if (!pendingSoftware.length) return;
+  $('software-pending-list').innerHTML = pendingSoftware.map((s, i) => {
+    const meta = [s.version && '版本 ' + s.version, s.publisher, s.source === 'startmenu' ? '开始菜单' : '已安装程序'].filter(Boolean).join(' · ');
+    return `<div class="sp-item"><button class="ghost tiny sp-folder" data-folder="${i}" title="打开软件所在文件夹">📁 文件夹</button><label><input type="checkbox" class="sp-check" data-i="${i}" checked><span class="sp-name">${escapeHtml(s.name)}</span><span class="sp-meta">${escapeHtml(meta)}</span></label></div>`;
+  }).join('');
+}
+
+function bindSoftwareEvents() {
+  $('software-pending-list').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.sp-folder');
+    if (!btn) return;
+    const s = pendingSoftware[Number(btn.dataset.folder)];
+    if (!s) return;
+    const r = await window.box.softwareOpenFolder(s);
+    if (!r || !r.ok) toast('打开失败：' + ((r && r.reason) || '未知原因'));
+  });
+  async function ignorePending() {
+    const names = pendingSoftware.map((s) => s.name);
+    if (names.length) {
+      try { await window.box.softwareIgnore(names); } catch (e) { /* 忽略失败也要关面板 */ }
+    }
+    pendingSoftware = [];
+    renderPendingSoftware();
+  }
+  $('software-pending-close').addEventListener('click', ignorePending);
+  $('software-pending-ignore').addEventListener('click', () => { ignorePending(); toast('已忽略，这些软件以后不再提示'); });
+  $('software-pending-add').addEventListener('click', async () => {
+    const checks = Array.from(document.querySelectorAll('.sp-check')).filter((c) => c.checked);
+    const picked = checks.map((c) => pendingSoftware[Number(c.dataset.i)]).filter(Boolean);
+    if (!picked.length) { toast('请先勾选要添加的软件'); return; }
+    const r = await window.box.softwareAddTools(picked);
+    if (!r || !r.ok) { toast('添加失败：' + ((r && r.error) || '未知原因')); return; }
+    toolsData = r.items || await window.box.toolsList();
+    pendingSoftware = [];
+    renderPendingSoftware();
+    await refreshTools();
+    toast(`已添加 ${r.added} 个软件到百宝囊`);
+  });
+  $('software-scan').addEventListener('click', async () => {
+    const btn = $('software-scan');
+    const out = $('software-result');
+    btn.disabled = true; btn.textContent = '扫描中…';
+    out.style.display = 'block'; out.textContent = '正在扫描本机已安装软件…';
+    try {
+      const r = await window.box.softwareCheck();
+      if (!r || !r.ok) { out.textContent = '扫描失败：' + ((r && r.error) || '未知原因'); return; }
+      if (r.firstRun) { out.textContent = `首次扫描已建立基线，记录 ${r.count} 个现有软件。下次起检测到新安装软件会提示你。`; return; }
+      const list = r.isNew || [];
+      if (!list.length) { out.textContent = r.reason || '没有检测到新安装的软件。'; return; }
+      out.textContent = `检测到 ${list.length} 个新软件：${list.map((s) => s.name).join('、')}${r.added !== undefined ? `（已自动收录 ${r.added} 个）` : '。已切换到百宝囊页，可勾选添加。'}`;
+      if (r.added === undefined) {
+        pendingSoftware = list;
+        renderPendingSoftware();
+        goTab('tools');
+      } else {
+        refreshTools();
+      }
+    } catch (e) {
+      out.textContent = '扫描异常：' + e.message;
+    } finally {
+      btn.disabled = false; btn.textContent = '立即扫描';
+    }
+  });
+  // 通知点击后：显示待确认列表
+  window.box.onSoftwareAdd((list) => {
+    if (!Array.isArray(list) || !list.length) return;
+    pendingSoftware = list;
+    renderPendingSoftware();
+    goTab('tools');
+  });
+  window.box.onToolsChanged(() => refreshTools());
+  window.box.onUninstalled((payload) => {
+    refreshTools();
+    if (payload && payload.removed) toast('检测到软件已卸载且无残留，记录已自动从百宝囊移除');
+    else if (payload && payload.residueCount) toast(`检测到软件已卸载，扫描到 ${payload.residueCount} 项残留，可在列表点「清理残留」`);
+    else toast('检测到软件已卸载，记录已更新');
+  });
+}
+
+// 消息中心铃铛：点击打开消息窗口，角标显示未读数
+function bindNotificationEvents() {
+  const bell = $('notif-bell');
+  const badge = $('notif-badge');
+  const updateBadge = (unread) => {
+    if (!badge) return;
+    const n = Number(unread) || 0;
+    badge.textContent = n > 99 ? '99+' : String(n);
+    badge.hidden = n === 0;
+  };
+  if (bell) bell.addEventListener('click', () => window.box.openNotifications());
+  window.box.onNotifChanged(updateBadge);
+  // 初始化时拉一次未读数
+  if (window.box.notifUnread) {
+    window.box.notifUnread().then((r) => { if (r && r.ok) updateBadge(r.unread); }).catch(() => {});
+  }
 }
 
 function formatResult(r) {
@@ -118,13 +976,14 @@ async function save(next, label) {
   settings = result.settings;
   fillForms(settings);
   updateCaptureDirUI();
+  renderShortcuts();
   toast(label + '已保存');
 }
 
 async function runNow() {
   toast('正在执行...');
   const result = await window.box.runNow();
-  $('last-result').textContent = formatResult(result);
+  setText('last-result', formatResult(result));
   toast(result && result.ok ? '发送成功' : '发送失败，请看结果');
 }
 
@@ -228,24 +1087,61 @@ async function init() {
   settings = await window.box.getSettings();
   captureDefaultDir = await window.box.getDefaultCaptureDir();
   updateCaptureDirUI();
-  applyTheme(settings.theme || 'light');
+  themeMode = ['light', 'dark', 'auto'].includes(settings.themeMode) ? settings.themeMode : (settings.theme === 'dark' ? 'dark' : 'light');
+  themeTime = normalizeThemeTime(settings.themeTime);
+  // 以主进程给的当前主题为准，保证与定时切换同步
+  const bootTheme = await window.box.getTheme();
+  applyTheme(bootTheme || computeTheme(themeMode, themeTime), true);
   fillForms(settings);
   $('ov-version').textContent = 'v' + (await window.box.getVersion());
   refreshLogs();
 
   const last = await window.box.getLastResult();
-  if (last) $('last-result').textContent = formatResult(last);
+  if (last) setText('last-result', formatResult(last));
 
   const goTab = (name) => {
     if (name === 'calculator') { window.box.openCalculator(); return; }
     const btn = document.querySelector(`.nav[data-tab="${name}"]`);
     if (!btn) return;
+    // 导航到百宝箱子页时自动展开父菜单（工具清单已独立为「百宝囊」，不在此列）
+    if (['capture', 'clipboard'].includes(name)) {
+      const gb = $('nav-group-tools');
+      const gc = $('nav-children-tools');
+      if (gb && gc && gc.hidden) {
+        gb.setAttribute('aria-expanded', 'true');
+        gb.classList.add('open');
+        gc.hidden = false;
+        try { localStorage.setItem('nav-group-tools-open', '1'); } catch (e) { /* ignore */ }
+      }
+    }
     document.querySelectorAll('.nav').forEach((b) => b.classList.remove('active'));
     document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
     btn.classList.add('active');
     $('tab-' + name).classList.add('active');
+    if (name === 'clipboard') renderClipHistory();
+    if (name === 'tools') refreshTools();
+    if (name === 'shortcuts') renderShortcuts();
   };
-  document.querySelectorAll('.nav').forEach((btn) => {
+  // 百宝箱父级菜单：点击展开/收起子菜单（不切换页面，窗口高度不随之变化）
+  const groupBtn = $('nav-group-tools');
+  const groupChildren = $('nav-children-tools');
+  if (groupBtn && groupChildren) {
+    groupBtn.addEventListener('click', () => {
+      const expanded = groupBtn.getAttribute('aria-expanded') === 'true';
+      groupBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      groupBtn.classList.toggle('open', !expanded);
+      groupChildren.hidden = expanded;
+      try { localStorage.setItem('nav-group-tools-open', expanded ? '' : '1'); } catch (e) { /* ignore */ }
+    });
+    let groupOpen = false;
+    try { groupOpen = localStorage.getItem('nav-group-tools-open') === '1'; } catch (e) { /* ignore */ }
+    if (groupOpen) {
+      groupBtn.setAttribute('aria-expanded', 'true');
+      groupBtn.classList.add('open');
+      groupChildren.hidden = false;
+    }
+  }
+  document.querySelectorAll('.nav:not(.nav-group)').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.id === 'nav-calculator') { window.box.openCalculator(); return; }
       goTab(btn.dataset.tab);
@@ -263,23 +1159,49 @@ async function init() {
   });
 
   $('save-qzone').addEventListener('click', () => save(gatherQzone(), '说说设置'));
+  $('s-backup-dir-pick').addEventListener('click', async () => {
+    const r = await window.box.toolsPickDirectory();
+    if (r && r.ok) $('s-backup-dir').value = r.path;
+  });
   $('save-settings').addEventListener('click', () => save(gatherSettings(), '偏好设置'));
+  $('ov-shutdown').addEventListener('change', async (e) => {
+    await save({ ...settings, shutdownAfterSend: e.target.checked }, '关机开关');
+  });
 
   document.querySelectorAll('#theme-switch button').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      applyTheme(btn.dataset.theme);
+      themeMode = btn.dataset.theme;
+      // 用户从输入框改了时间就一并采纳，非法值回退默认
+      themeTime = normalizeThemeTime($('s-theme-time').value);
+      $('s-theme-time').value = themeTime;
+      applyTheme(computeTheme(themeMode, themeTime));
       await save(gatherSettings(), '外观主题');
     });
   });
+  $('s-theme-time').addEventListener('change', () => {
+    themeTime = normalizeThemeTime($('s-theme-time').value);
+    $('s-theme-time').value = themeTime;
+    if (themeMode === 'auto') applyTheme(computeTheme(themeMode, themeTime));
+  });
+  // 主进程跨点自动切换时，把新主题同步到主窗口（不反向通知，避免回环）
+  if (window.box && window.box.onTheme) {
+    window.box.onTheme((t) => applyTheme(t, true));
+  }
+  // 新装软件检测分段按钮：仅切换选中态，点「保存设置」后生效（沿用原下拉框行为）
+  document.querySelectorAll('#s-software-watch button').forEach((btn) => {
+    btn.addEventListener('click', () => setSoftwareWatch(btn.dataset.value));
+  });
   $('theme-toggle-side').addEventListener('click', async () => {
-    applyTheme(currentTheme === 'light' ? 'dark' : 'light');
+    // 侧边栏快切：按当前实际主题取反，切换后固定为手动，不再跟随时间
+    themeMode = currentTheme === 'light' ? 'dark' : 'light';
+    applyTheme(themeMode);
     await save(gatherSettings(), '外观主题');
   });
   $('run-now').addEventListener('click', runNow);
   $('login-qzone').addEventListener('click', async () => {
     toast('正在打开登录窗口，请按提示完成授权...');
     const result = await window.box.login();
-    $('last-result').textContent = formatResult(result);
+    setText('last-result', formatResult(result));
     toast(result && result.ok ? '登录成功，登录态已保存' : '登录未完成，请看结果');
   });
   $('test-qzone').addEventListener('click', async () => {
@@ -296,18 +1218,28 @@ async function init() {
 
   // 截图工具
   document.querySelectorAll('#capture-mode button').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       document.querySelectorAll('#capture-mode button').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       captureMode = btn.dataset.mode;
+      await persistCaptureOptions();
     });
   });
   document.querySelectorAll('#capture-delay button').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       document.querySelectorAll('#capture-delay button').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       captureDelay = Number(btn.dataset.delay) || 0;
+      await persistCaptureOptions();
     });
+  });
+  window.box.onCaptureOptions((opts) => {
+    if (!opts) return;
+    captureMode = opts.mode === 'full' ? 'full' : 'rect';
+    captureDelay = Math.min(60, Math.max(0, Number(opts.delay) || 0));
+    document.querySelectorAll('#capture-mode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === captureMode));
+    document.querySelectorAll('#capture-delay button').forEach((b) => b.classList.toggle('active', Number(b.dataset.delay) === captureDelay));
+    updateCaptureDelayNote();
   });
   $('capture-dir-pick').addEventListener('click', async () => {
     const dir = await window.box.pickCaptureDir();
@@ -329,21 +1261,27 @@ async function init() {
     }
     const copied = result.copied ? '已复制到剪贴板，可直接粘贴。' : '剪贴板不可用，图片已保存到文件。';
     box.textContent = `已保存：${result.file}\n尺寸：${result.width} × ${result.height}\n${copied}`;
-    toast(result.copied ? '截图完成，已复制到剪贴板' : '截图完成，已保存到文件');
-  });
-  window.box.onCaptureResult((r) => {
-    if (r && r.ok) toast(r.copied ? '截图完成，已复制到剪贴板' : '截图完成，已保存到文件');
   });
   $('open-site').addEventListener('click', async () => {
     const homepage = await window.box.getHomepage();
     window.box.openExternal(homepage);
   });
 
-  window.box.onTaskResult((r) => { $('last-result').textContent = formatResult(r); });
+  bindClipboardEvents();
+  bindShortcutEvents();
+  await refreshTools();
+  bindToolEvents();
+  bindSoftwareEvents();
+  bindNotificationEvents();
+
+  window.box.onTaskResult((r) => { setText('last-result', formatResult(r)); });
   window.box.onUpdateResult((r) => {
     if (!r || !r.ok) return;
     $('ov-update').textContent = r.hasUpdate ? `有新版本 ${r.latest}` : '已是最新版本';
   });
+
+  // 窗口默认尺寸（1152×756）由主进程 createWindow 固定，这里不再 fit，
+  // 否则会覆盖用户设定的默认高度。用户手动拖拽后的尺寸也会保留。
 }
 
 init().catch((e) => toast('初始化失败：' + e.message));

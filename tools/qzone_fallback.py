@@ -82,7 +82,6 @@ def marker_path():
 def browsers_root():
     candidates = [
         os.environ.get("PLAYWRIGHT_BROWSERS_PATH"),
-        r"F:\ms-playwright",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright"),
     ]
     for c in candidates:

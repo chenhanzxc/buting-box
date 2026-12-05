@@ -17,6 +17,9 @@ const config = {
   legacyProfileDir: process.env.BUTING_QZONE_PROFILE || '',
   defaultSettings: {
     theme: 'light',
+    // 主题模式：light=固定浅色 / dark=固定深色 / auto=按时间自动（themeTime 之后为深色）
+    themeMode: 'auto',
+    themeTime: '19:00',
     enabled: false,
     time: '23:00',
     message: '早睡身体好',
@@ -24,8 +27,16 @@ const config = {
     delayMin: 1,
     delayMax: 59,
     withImage: true,
+    shutdownAfterSend: false,
     profileDir: '',
     captureDir: '',
+    captureMode: 'rect',
+    captureDelay: 0,
+    clipboardShortcut: 'CommandOrControl+Shift+V',
+    calculatorShortcut: 'CommandOrControl+Alt+C',
+    captureShortcut: 'CommandOrControl+Alt+S',
+    mainWindowShortcut: 'CommandOrControl+Alt+H',
+    postShortcut: 'CommandOrControl+Shift+Alt+P',
     sender: {
       command: 'python',
       args: '{SCRIPT} --post',
@@ -34,7 +45,12 @@ const config = {
     autoCheckUpdate: true,
     autoStart: false,
     minimizeToTray: true,
-    notifyOnSend: true
+    notifyOnSend: true,
+    // 新装软件检测：off=关闭 / prompt=提示后手动添加 / auto=自动添加到百宝囊
+    softwareWatch: 'prompt',
+    // 百宝囊导入/导出备份的默认目录（空=用上次目录或系统默认）
+    backupDir: '',
+    lastBackupDir: ''
   }
 };
 

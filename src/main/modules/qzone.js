@@ -96,7 +96,6 @@ function playwrightBrowsersRoots() {
   const local = process.env.LOCALAPPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '');
   return [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
-    'F:\\ms-playwright',
     local ? path.join(local, 'ms-playwright') : ''
   ].filter(Boolean);
 }

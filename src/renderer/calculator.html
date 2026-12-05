@@ -26,6 +26,12 @@
     }
     .icon-btn:hover { background: #e6e6e6; }
     .icon-btn svg { width: 16px; height: 16px; fill: currentColor; display: block; }
+    .icon-btn.close-round {
+      width: 26px; height: 26px; border-radius: 50%;
+      background: #e9e9ec; color: #666; border: 1px solid #dcdce0;
+    }
+    .icon-btn.close-round:hover { background: rgba(227, 93, 93, .12); color: #dc2626; border-color: #dc2626; }
+    .icon-btn.close-round svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
     .mode-title { font-size: 14px; font-weight: 600; color: #1a1a1a; }
     .topbar .spacer { flex: 1; }
 
@@ -184,7 +190,7 @@
   <div id="history-panel">
     <div class="history-head">
       <h3>历史记录</h3>
-      <button class="icon-btn" id="btn-history-close" title="关闭">✕</button>
+      <button class="icon-btn close-round" id="btn-history-close" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
     <div id="history-list"></div>
     <div class="history-foot"><button type="button" id="btn-history-clear">清空历史</button></div>
