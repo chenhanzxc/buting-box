@@ -65,10 +65,10 @@ schtasks /Change /TN "QQZoneDailyPost" /DISABLE
 
 1. 在 GitHub 上创建仓库 `buting-box`。
 2. 仓库 Settings → Pages → Source 选择 `main` 分支的 `/site` 目录，下载站上线。
-3. 本地改 `package.json` 的 `version`（如 `0.1.0`），打标签并推送：
+3. 本地改 `package.json` 的 `version`（如 `0.2.0`），打标签并推送：
    ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.2.0
+   git push origin v0.2.0
    ```
 4. GitHub Actions 自动构建 `.exe` 并上传到该标签的 Release，下载站和客户端会自动读到最新版本。
 

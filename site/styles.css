@@ -23,9 +23,8 @@ body {
 .top { display: flex; justify-content: space-between; align-items: center; padding: 24px 0; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
 .logo {
-  width: 32px; height: 32px; border-radius: 9px; background: var(--accent);
-  color: #fff; display: inline-flex; align-items: center; justify-content: center;
-  font-size: 15px;
+  width: 32px; height: 32px; border-radius: 9px; object-fit: contain;
+  display: block;
 }
 .top-link { color: var(--muted); text-decoration: none; font-size: 14px; }
 .top-link:hover { color: var(--accent); }
@@ -46,9 +45,9 @@ h1 { font-size: 42px; line-height: 1.3; margin: 18px 0; font-weight: 700; letter
 
 .hero-art { position: relative; height: 280px; display: flex; align-items: center; justify-content: center; }
 .box-icon {
-  width: 130px; height: 130px; border-radius: 32px; background: var(--accent);
-  color: #fff; font-size: 52px; display: flex; align-items: center; justify-content: center;
+  width: 130px; height: 130px; object-fit: contain;
   position: relative; z-index: 2;
+  filter: drop-shadow(0 12px 24px rgba(27, 32, 48, .12));
 }
 .orbit { position: absolute; border: 1px solid var(--line); border-radius: 50%; }
 .orbit.one { width: 210px; height: 210px; }
