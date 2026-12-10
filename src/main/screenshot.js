@@ -2,6 +2,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { spawn } = require('child_process');
 const {
   app, BrowserWindow, desktopCapturer, clipboard, ClipboardItem,
@@ -23,6 +24,96 @@ let captureSeq = 0;
 let cancelSeq = -1;
 // showOverlay 等待渲染层 ready 时挂起的闸门，取消时立即放行，避免空壳遮罩与 busy 卡死
 let overlayGate = null;
+// 进入框选瞬间抓到的静态画面：遮罩用它当背景，确认时也用它裁剪，保证预览=保存
+let frozenImage = null;
+
+// 截图期间临时拦截系统组合键：常驻 PowerShell 低层键盘钩子，靠标记文件临时启用。
+let hotkeyBlocker = null;
+let hotkeyFlag = path.join(os.tmpdir(), 'buting-hotkey-block-' + process.pid + '.flag');
+// ESC 全局兜底：钩子进程检测到 Esc 后写这个文件，主进程轮询到就取消截图
+let hotkeyCancelFlag = path.join(os.tmpdir(), 'buting-hotkey-cancel-' + process.pid + '.flag');
+let hotkeyCancelTimer = null;
+let captureHooks = {};
+let shortcutsSuspended = false;
+
+function setCaptureHooks(hooks) { captureHooks = hooks || {}; }
+
+function suspendAppShortcuts(suspended) {
+  const want = !!suspended;
+  if (want === shortcutsSuspended) return;
+  shortcutsSuspended = want;
+  try {
+    if (captureHooks.onSuspend) captureHooks.onSuspend(want);
+  } catch (e) {
+    logger.warn('[截图] 快捷键临时停用/恢复失败', e.message);
+  }
+}
+
+function blockerScript() {
+  const candidates = [
+    path.join(app.getAppPath(), 'tools', 'win_hotkey_blocker.ps1'),
+    path.join(process.resourcesPath || '', 'app', 'tools', 'win_hotkey_blocker.ps1')
+  ];
+  return candidates.find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } }) || candidates[0];
+}
+
+function ensureHotkeyBlocker() {
+  if (hotkeyBlocker && !hotkeyBlocker.killed && !hotkeyBlocker.exitCode) return true;
+  const script = blockerScript();
+  try {
+    if (!fs.existsSync(script)) return false;
+    hotkeyBlocker = spawn('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', script, '-FlagPath', hotkeyFlag, '-CancelPath', hotkeyCancelFlag
+    ], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    if (hotkeyBlocker.stderr) {
+      hotkeyBlocker.stderr.on('data', (d) => { err = (err + d.toString()).slice(-500); });
+    }
+    hotkeyBlocker.on('error', (e) => {
+      logger.warn('[截图] 热键拦截助手启动失败', e.message);
+      hotkeyBlocker = null;
+    });
+    hotkeyBlocker.on('exit', (code) => {
+      if (code) logger.warn('[截图] 热键拦截助手退出，退出码 ' + code + (err ? '：' + err : ''));
+      hotkeyBlocker = null;
+      try { fs.unlinkSync(hotkeyFlag); } catch (e) { /* ignore */ }
+      try { fs.unlinkSync(hotkeyCancelFlag); } catch (e) { /* ignore */ }
+    });
+    return true;
+  } catch (e) {
+    logger.warn('[截图] 热键拦截助手启动异常', e.message);
+    hotkeyBlocker = null;
+    return false;
+  }
+}
+
+function armHotkeyBlocker() {
+  if (!ensureHotkeyBlocker()) return;
+  try { fs.unlinkSync(hotkeyCancelFlag); } catch (e) { /* ignore */ }
+  try { fs.writeFileSync(hotkeyFlag, '1'); } catch (e) { logger.warn('[截图] 启用热键拦截失败', e.message); }
+  if (!hotkeyCancelTimer) {
+    hotkeyCancelTimer = setInterval(() => {
+      if (fs.existsSync(hotkeyCancelFlag)) cancel();
+    }, 100);
+  }
+}
+
+function disarmHotkeyBlocker() {
+  try { fs.unlinkSync(hotkeyFlag); } catch (e) { /* 文件不存在即已解除 */ }
+  try { fs.unlinkSync(hotkeyCancelFlag); } catch (e) { /* ignore */ }
+  if (hotkeyCancelTimer) {
+    clearInterval(hotkeyCancelTimer);
+    hotkeyCancelTimer = null;
+  }
+}
+
+app.on('before-quit', () => {
+  disarmHotkeyBlocker();
+  if (hotkeyBlocker && !hotkeyBlocker.killed) {
+    try { hotkeyBlocker.kill(); } catch (e) { /* ignore */ }
+  }
+});
 
 function setMainWindow(win) { mainWindow = win; }
 
@@ -68,6 +159,11 @@ function finish(result) {
   // 截图结束即销毁遮罩，下次截图重建全新窗口（微信式，无旧画面残留）
   hideOverlay();
   closeCountdown();
+  // 静态帧用完即释放，避免大图常驻内存
+  frozenImage = null;
+  // 截图一结束立刻解除热键拦截并恢复本应用快捷键
+  disarmHotkeyBlocker();
+  suspendAppShortcuts(false);
   // 截图结束后不主动唤起主窗口：窗口保持截图前的隐藏状态
   busy = false;
   if (resolveCapture) {
@@ -87,6 +183,9 @@ function showCountdown(display, seconds) {
       frame: false, transparent: true, alwaysOnTop: true, focusable: false,
       skipTaskbar: true, resizable: false, movable: false, hasShadow: false
     });
+    // 提到系统允许的最高普通置顶层级，避免被其他置顶窗口盖住倒计时
+    countdownWin.setAlwaysOnTop(true, 'screen-saver');
+    countdownWin.moveTop();
     const html = '<!doctype html><html><head><meta charset="utf-8"><style>' +
       'html,body{margin:0;height:100%;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden}' +
       '#n{width:110px;height:110px;border-radius:50%;background:rgba(16,17,22,.88);color:#fff;font:600 54px "Segoe UI",sans-serif;' +
@@ -299,6 +398,8 @@ function ensureOverlay() {
     }
   });
   overlayWin.setBounds(display.bounds);
+  // 微信式置顶：screen-saver 是 Windows 普通窗口可用的最高 alwaysOnTop 层级
+  overlayWin.setAlwaysOnTop(true, 'screen-saver');
   overlayReady = new Promise((resolve) => {
     let settled = false;
     const done = () => { if (!settled) { settled = true; resolve(); } };
@@ -314,6 +415,10 @@ function ensureOverlay() {
 }
 
 function prewarm() {
+  // 上次强退可能留下标记文件，启动先清掉，避免热键钩子一开机就处于启用态
+  disarmHotkeyBlocker();
+  // 提前拉起热键拦截助手，避免首次截图时 Add-Type 编译造成延迟
+  ensureHotkeyBlocker();
   ensureOverlay().catch((e) => logger.warn('[截图] 预加载遮罩失败', e.message));
   // 后台预热 GDI 抓屏助手，让首次截图也不用等 python 启动
   startGrabber().catch(() => {});
@@ -348,19 +453,30 @@ async function showOverlay(display, t0, overlayPromise) {
   // 默认选区用工作区（不含任务栏），但遮罩窗口仍覆盖整屏——
   // workArea 相对 bounds 的偏移/尺寸交给渲染层，任务栏那条留在选区外被压暗。
   const work = display.workArea || display.bounds;
+  // 启动瞬间冻结一帧：遮罩显示这张静态图，确认时也用它裁剪，预览与保存完全一致。
+  try {
+    frozenImage = await grabScreen(display);
+  } catch (e) {
+    logger.warn('[截图] 预抓屏失败，退回实时桌面', e.message);
+    frozenImage = null;
+  }
   overlayWin.webContents.send('capture:init', {
     viewW: display.bounds.width,
     viewH: display.bounds.height,
     workX: Math.round(work.x - display.bounds.x),
     workY: Math.round(work.y - display.bounds.y),
     workW: Math.round(work.width),
-    workH: Math.round(work.height)
+    workH: Math.round(work.height),
+    bg: frozenImage ? frozenImage.toDataURL() : ''
   });
   const canceledWhileWaiting = await ready;
   if (canceledWhileWaiting || cancelSeq >= seq || cancelRequested) return false;
   if (!overlayWin || overlayWin.isDestroyed()) throw new Error('截图遮罩已关闭');
   // 透明窗口 show 后，渲染层在可见状态下提交蒙层画面（rAF 在隐藏态不触发）。
   // 不对透明窗口做 setOpacity 切换——之前该组合在 Windows 上合成异常。
+  // 显示前再次提层级并 moveTop，防止等待渲染期间被别的置顶窗口插到前面。
+  overlayWin.setAlwaysOnTop(true, 'screen-saver');
+  overlayWin.moveTop();
   overlayWin.show();
   overlayWin.focus();
   await new Promise((resolve) => {
@@ -378,7 +494,7 @@ async function showOverlay(display, t0, overlayPromise) {
     overlayWin.webContents.send('capture:paint');
   });
   if (cancelSeq >= seq || cancelRequested || !overlayWin || overlayWin.isDestroyed()) return false;
-  logger.info('[截图] 进入选区 ' + (Date.now() - t0) + 'ms（实时桌面，无预抓屏）');
+  logger.info('[截图] 进入选区 ' + (Date.now() - t0) + 'ms（启动瞬间静态帧）');
   return true;
 }
 
@@ -410,6 +526,9 @@ async function startCapture(options = {}) {
   const t0 = Date.now();
   busy = true;
   cancelRequested = false;
+  // 截图一开始就拦截组合键并停掉本应用全局快捷键，避免别的窗口被热键唤起盖住屏幕
+  armHotkeyBlocker();
+  suspendAppShortcuts(true);
   const seq = ++captureSeq;
   const mode = options.mode || 'rect';
   const delay = Math.max(0, Number(options.delay) || 0);
@@ -419,11 +538,15 @@ async function startCapture(options = {}) {
     if (delay > 0) {
       const proceed = await showCountdown(display, delay);
       if (!proceed) {
+        disarmHotkeyBlocker();
+        suspendAppShortcuts(false);
         busy = false;
         return { ok: false, reason: '已取消', canceled: true };
       }
     }
     if (cancelRequested) {
+      disarmHotkeyBlocker();
+      suspendAppShortcuts(false);
       busy = false;
       return { ok: false, reason: '已取消', canceled: true };
     }
@@ -433,6 +556,8 @@ async function startCapture(options = {}) {
     if (mode === 'full') {
       const image = await grabScreen(display);
       const result = await saveAndCopy(image);
+      disarmHotkeyBlocker();
+      suspendAppShortcuts(false);
       busy = false;
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('capture:result', result);
       return result;
@@ -450,13 +575,19 @@ async function startCapture(options = {}) {
     logger.error('截图失败', e.message);
     closeOverlay();
     closeCountdown();
+    disarmHotkeyBlocker();
+    suspendAppShortcuts(false);
     busy = false;
     const result = { ok: false, reason: e.message };
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('capture:result', result);
     return result;
   } finally {
     // 只清理本轮的 busy，避免新一轮截图已经开始后被旧轮误清
-    if (seq === captureSeq && !resolveCapture) busy = false;
+    if (seq === captureSeq && !resolveCapture) {
+      disarmHotkeyBlocker();
+      suspendAppShortcuts(false);
+      busy = false;
+    }
   }
 }
 
@@ -478,16 +609,19 @@ function register() {
 
   ipcMain.on('capture:done', async (_e, pixels) => {
     if (!pixels) return finish({ ok: false, reason: '截图数据已丢失' });
-    // 微信式：确认这一刻才抓屏。必须先销毁透明窗口，避免把蒙层/选框一起截进去；
-    // 留一帧时间给系统完成窗口销毁的合成，再抓屏。
+    // 直接用进入选区那一帧的静态图，不再确认时重新抓屏；
+    // 这样预览里看到的内容和最终保存的内容完全一致，画面也不会在框选期间继续动。
     hideOverlay();
-    await new Promise((r) => setTimeout(r, 50));
-    let image;
-    try {
-      image = await grabScreen(screen.getPrimaryDisplay());
-    } catch (e) {
-      logger.error('[截图] 确认时抓屏失败', e.message);
-      return finish({ ok: false, reason: '抓屏失败：' + e.message });
+    let image = frozenImage;
+    if (!image) {
+      // 预抓屏异常时兜底：销毁遮罩后留一帧合成时间再抓
+      await new Promise((r) => setTimeout(r, 50));
+      try {
+        image = await grabScreen(screen.getPrimaryDisplay());
+      } catch (e) {
+        logger.error('[截图] 确认时抓屏失败', e.message);
+        return finish({ ok: false, reason: '抓屏失败：' + e.message });
+      }
     }
     const imgSize = image.getSize();
     const sx = imgSize.width / (pixels.viewW || imgSize.width);
@@ -518,4 +652,4 @@ function cancel() {
   return true;
 }
 
-module.exports = { register, setMainWindow, startCapture, cancel, prewarm };
+module.exports = { register, setMainWindow, setCaptureHooks, startCapture, cancel, prewarm };

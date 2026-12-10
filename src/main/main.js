@@ -16,6 +16,9 @@ const tools = require('./tools');
 const softwareWatch = require('./software-watch');
 const notifications = require('./notifications');
 const uninstall = require('./uninstall');
+const autoLogin = require('./auto-login');
+const qqBot = require('./qq-bot');
+const dataBackup = require('./data-backup');
 
 let win = null;
 let tray = null;
@@ -32,6 +35,9 @@ let lastResult = null;
 const CLIP_PANEL_WIDTH = 360;
 let activeShortcuts = {};
 app.isQuitting = false;
+// 显示名统一为「不停、百宝箱」后，仍把用户数据固定在原来的 buting-box 目录，
+// 避免历史设置、剪贴板、QQ 空间登录态被迁到新目录后读不到。
+app.setPath('userData', path.join(app.getPath('appData'), 'buting-box'));
 // 托盘常驻工具不需要 GPU 加速，也避免部分机器上的 GPU 缓存冲突
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-gpu');
@@ -39,7 +45,56 @@ app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-software-rasterizer');
 app.commandLine.appendSwitch('no-sandbox');
 
-const scheduler = new Scheduler(() => runTask(false), (...args) => logger.info('[调度器]', ...args));
+const scheduler = new Scheduler(() => runTask(false), (...args) => logger.info('[调度器]', ...args), nextRunTarget);
+
+// 早睡说说：启动时先摇出当天精确执行时间，面板据此显示，调度器也按这个时间触发。
+const SCHEDULE_KEYS = ['enabled', 'time', 'randomDelay', 'delayMin', 'delayMax'];
+
+function scheduleChanged(before, after) {
+  return SCHEDULE_KEYS.some((key) => String(before && before[key]) !== String(after && after[key]));
+}
+
+function computeRunTarget(settings, baseDay = new Date()) {
+  const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(settings && settings.time) ? settings.time : '23:00';
+  const [hour, minute] = time.split(':').map(Number);
+  const base = new Date(baseDay);
+  base.setHours(hour, minute, 0, 0);
+  if (!settings || !settings.randomDelay) return base;
+  const min = Math.max(0, Number(settings.delayMin) || 1);
+  const max = Math.max(min, Number(settings.delayMax) || 59);
+  const minutes = min + Math.floor(Math.random() * (max - min + 1));
+  return new Date(base.getTime() + minutes * 60 * 1000);
+}
+
+function ensureRunTarget(settings, now = new Date(), force = false) {
+  if (!force && settings && settings.nextRunAt) {
+    const parsed = new Date(settings.nextRunAt);
+    if (!isNaN(parsed.getTime()) && parsed.getTime() > now.getTime()) return parsed;
+  }
+  let target = computeRunTarget(settings, now);
+  if (target.getTime() <= now.getTime()) {
+    const tomorrow = new Date(now);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    target = computeRunTarget(settings, tomorrow);
+  }
+  return target;
+}
+
+function saveRunTarget(settings, target) {
+  return store.save({ ...settings, nextRunAt: target.toISOString() });
+}
+
+function nextRunTarget() {
+  const settings = store.load();
+  if (!settings.enabled) return null;
+  const target = ensureRunTarget(settings, new Date(), true);
+  saveRunTarget(settings, target);
+  return target;
+}
+
+function withRuntimeInfo(settings) {
+  return { ...settings, sentToday: fs.existsSync(getSentMarkerPath()) };
+}
 
 // ---------- 主题：固定浅/深 或 按时间自动 ----------
 function parseThemeTime(value) {
@@ -64,7 +119,7 @@ function resolveTheme(settings) {
 
 function broadcastTheme(theme) {
   currentTheme = theme;
-  for (const w of [win, calcWin, clipWin, notifWin]) {
+  for (const w of [win, calcWin, clipWin, notifWin, shutdownWin]) {
     if (w && !w.isDestroyed()) w.webContents.send('theme:set', theme);
   }
 }
@@ -201,6 +256,23 @@ function setShortcutRecording(value) {
   }
 }
 
+// 截图期间临时停用本应用自己的全局快捷键，结束/取消后自动恢复
+screenshot.setCaptureHooks({
+  onSuspend: (suspended) => {
+    if (suspended) {
+      for (const def of SHORTCUT_DEFS) {
+        const acc = activeShortcuts[def.key];
+        if (acc) { try { globalShortcut.unregister(acc); } catch (e) { /* ignore */ } }
+        delete activeShortcuts[def.key];
+      }
+      logger.info('[截图] 截图期间已临时停用本应用快捷键');
+    } else {
+      applyShortcuts(store.load());
+      logger.info('[截图] 截图结束，已恢复本应用快捷键');
+    }
+  }
+});
+
 function setAppMenu() {
   // 顶部「文件/编辑/视图/窗口/帮助」菜单栏在本应用里没有实际作用：
   // 所有入口（显示隐藏、计算器、截图、剪贴板、发送、检查更新、退出）都在系统托盘菜单，
@@ -222,7 +294,7 @@ function createWindow() {
     // 不小于 880：低于 800 会触发响应式里侧栏缩窄，挤坏左上角的品牌区布局
     minWidth: 880,
     minHeight: 560,
-    title: '不停、的百宝箱',
+    title: '不停、百宝箱',
     icon: path.join(__dirname, '..', '..', 'build', 'icon.ico'),
     show: !startHidden,
     webPreferences: {
@@ -407,13 +479,28 @@ async function pasteToHwnd(hwnd) {
   await helperCommand('paste ' + h);
 }
 
+// 面板显示时不激活窗口：当前输入框保持焦点，可以像 Win10 剪贴板那样继续打字。
+// 代价是面板内的键盘事件收不到，所以面板可见期间临时占用全局 Esc 来关闭（hide 后立即注销，不常驻干扰其他软件）。
+function registerClipboardEsc() {
+  try {
+    if (!globalShortcut.isRegistered('Escape')) {
+      globalShortcut.register('Escape', () => {
+        if (clipWin && !clipWin.isDestroyed() && clipWin.isVisible()) hideClipboardWindow();
+      });
+    }
+  } catch (e) { /* 注册失败时仍可用 Alt+A 或面板 × 关闭 */ }
+}
+function unregisterClipboardEsc() {
+  try { globalShortcut.unregister('Escape'); } catch (e) { /* ignore */ }
+}
+
 async function openClipboardWindow() {
   await rememberClipboardCaller();
   if (clipWin && !clipWin.isDestroyed()) {
     if (clipWin.isMinimized()) clipWin.restore();
-    clipWin.setSkipTaskbar(false);
-    clipWin.show();
-    clipWin.focus();
+    clipWin.setSkipTaskbar(true);
+    clipWin.setAlwaysOnTop(true, 'floating');
+    clipWin.showInactive();
     return;
   }
   const bounds = clipPanelBounds();
@@ -425,6 +512,8 @@ async function openClipboardWindow() {
     frame: false,
     hasShadow: true,
     resizable: false,
+    show: false,
+    skipTaskbar: true,
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
@@ -434,9 +523,14 @@ async function openClipboardWindow() {
   // 独立面板不需要主菜单；深色/浅色跟随主窗口主题
   if (process.platform !== 'darwin') clipWin.removeMenu();
   clipWin.setIcon(getIcon());
+  // 普通置顶：盖住普通窗口，但不压住截图遮罩/关机倒计时（screen-saver 层）
+  clipWin.setAlwaysOnTop(true, 'floating');
   clipWin.loadFile(path.join(__dirname, '..', 'renderer', 'clipboard.html'));
   clipWin.webContents.on('did-finish-load', () => {
-    if (clipWin && !clipWin.isDestroyed()) clipWin.webContents.send('theme:set', currentTheme);
+    if (clipWin && !clipWin.isDestroyed()) {
+      clipWin.webContents.send('theme:set', currentTheme);
+      clipWin.showInactive();
+    }
   });
   // 始终吸附在屏幕右侧竖条，拖动后自动归位
   clipWin.on('moved', () => {
@@ -447,13 +541,13 @@ async function openClipboardWindow() {
     clipWin.setPosition(target.x, target.y);
   });
   // 最小化 / 隐藏后暂停面板刷新，后台不空转
-  clipWin.on('minimize', () => { clipWin.setSkipTaskbar(true); notifyClipboardPaused(true); });
-  clipWin.on('hide', () => notifyClipboardPaused(true));
-  clipWin.on('restore', () => { clipWin.setSkipTaskbar(false); notifyClipboardPaused(false); });
-  clipWin.on('show', () => notifyClipboardPaused(false));
+  clipWin.on('minimize', () => { clipWin.setSkipTaskbar(true); unregisterClipboardEsc(); notifyClipboardPaused(true); });
+  clipWin.on('hide', () => { unregisterClipboardEsc(); notifyClipboardPaused(true); });
+  clipWin.on('restore', () => { clipWin.setSkipTaskbar(true); registerClipboardEsc(); notifyClipboardPaused(false); });
+  clipWin.on('show', () => { registerClipboardEsc(); notifyClipboardPaused(false); });
   // 用户从面板切回别的输入框时，更新“粘贴目标”窗口
   clipWin.on('blur', () => rememberClipboardCaller());
-  clipWin.on('closed', () => { clipWin = null; notifyClipboardPaused(false); });
+  clipWin.on('closed', () => { unregisterClipboardEsc(); clipWin = null; notifyClipboardPaused(false); });
 }
 
 // 全局快捷键：面板已打开时再按一次就收起；最小化 / 隐藏时按则恢复。
@@ -482,7 +576,7 @@ async function pasteClipboardValue(id) {
 
 function createTray() {
   tray = new Tray(getIcon());
-  tray.setToolTip('不停、的百宝箱');
+  tray.setToolTip('不停、百宝箱');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示 / 隐藏主窗口', click: () => (win && win.isVisible() ? win.hide() : showWindow()) },
     { label: '计算器', click: () => toggleCalculatorWindow() },
@@ -510,6 +604,23 @@ function markSentToday() {
   }
 }
 
+// QQ 机器人推送发说说结果：只在开关开启且已完成握手时发送，失败写入通知中心与日志，绝不影响发说说主流程。
+async function pushToQQBot(title, body) {
+  const s = store.load();
+  if (!s.qqBotPush || !s.qqBotOpenid) return;
+  const content = `【不停、百宝箱】${title}\n${body}`;
+  const r = await qqBot.sendText({
+    appId: s.qqBotAppId, appSecret: s.qqBotAppSecret, openid: s.qqBotOpenid, text: content, logger
+  });
+  if (r.ok) {
+    logger.info('[QQ机器人] 已推送到 QQ 单聊');
+  } else {
+    logger.warn('[QQ机器人] 推送失败:', r.error);
+    pushNotice({ type: 'qqbot', title: 'QQ 机器人推送失败', body: r.error });
+  }
+  return r;
+}
+
 async function runTask(manual) {
   const settings = store.load();
   if (!manual && !settings.enabled) {
@@ -531,52 +642,94 @@ async function runTask(manual) {
     const body = result.ok ? settings.message : (result.reason || '未知原因');
     pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
     if (settings.notifyOnSend) new Notification({ title, body }).show();
+    // QQ 机器人推送：只转发发说说结果，失败不影响主流程
+    if (settings.qqBotPush) {
+      pushToQQBot(title, body).catch((e) => logger.warn('[QQ机器人] 推送异常:', e.message));
+    }
   }
-  // 手动发送成功：开启关机开关时弹窗询问，不再「测试发送直接跳过关机」
-  if (result.ok && manual && settings.shutdownAfterSend) {
-    askShutdownAfterManualSend();
-  }
-  // 定时自动发送成功后关机：失败不关机；给 60 秒缓冲可用 shutdown /a 取消
-  if (result.ok && !manual && settings.shutdownAfterSend) {
-    scheduleShutdownAfterSend('定时说说发送成功');
+  // 发送成功后关机：失败一律不关机；开关开启则立即启动 60 秒倒计时，无人操作自动关机。
+  // 只有人为点「不关机」才取消。手动与定时都走同一套倒计时窗口。
+  if (result.ok && settings.shutdownAfterSend) {
+    scheduleShutdownAfterSend(manual ? '手动说说发送成功' : '定时说说发送成功');
   }
   return lastResult;
 }
 
-// 手动发送走询问制：发送成功后弹窗确认，避免测试时误关，也满足提前发完就睡
-async function askShutdownAfterManualSend() {
-  try {
-    const { response } = await dialog.showMessageBox({
-      type: 'question',
-      buttons: ['60 秒后关机', '不关机'],
-      defaultId: 0,
-      cancelId: 1,
-      title: '说说已发送',
-      message: '说说发送成功，是否 60 秒后关机？',
-      detail: '这段时间内可在运行框输入 shutdown /a 取消关机。'
-    });
-    if (response === 0) scheduleShutdownAfterSend('手动说说发送成功');
-    else logger.info('[关机] 手动发送后选择不关机');
-  } catch (e) {
-    logger.warn('[关机] 手动发送后询问失败', e.message);
-  }
-}
+// 发完说说后的关机：只弹客户端自己的倒计时窗口，不提前下发 shutdown /t，
+// 避免 Windows 弹出蓝色系统关机对话框。倒计时到 0 才执行 shutdown /s /t 0。
+let shutdownWin = null;
+let shutdownTimer = null;
+const SHUTDOWN_SECONDS = 60;
 
-function scheduleShutdownAfterSend(source = '定时说说发送成功') {
-  const detail = `${source}，60 秒后关机。取消请在运行框输入 shutdown /a`;
-  logger.info('[关机] ' + detail);
-  pushNotice({ type: 'shutdown', title: '即将关机', body: detail });
-  new Notification({
-    title: '即将关机',
-    body: detail
-  }).show();
+function doShutdownNow(source) {
   try {
-    require('child_process').exec(`shutdown /s /t 60 /c "${source}，60秒后自动关机"`, (err) => {
+    require('child_process').exec(`shutdown /s /t 0 /c "${source}，倒计时结束自动关机"`, (err) => {
       if (err) logger.warn('[关机] 执行关机命令失败', err.message);
     });
   } catch (e) {
     logger.error('[关机] 执行关机命令异常', e.message);
   }
+}
+
+function scheduleShutdownAfterSend(source = '定时说说发送成功') {
+  const detail = `${source}，${SHUTDOWN_SECONDS} 秒后自动关机；点窗口「不关机」可取消`;
+  logger.info('[关机] ' + detail);
+  pushNotice({ type: 'shutdown', title: '即将关机', body: detail });
+  new Notification({ title: '即将关机', body: detail }).show();
+  openShutdownCountdown(source);
+}
+
+function openShutdownCountdown(source) {
+  try {
+    if (shutdownWin && !shutdownWin.isDestroyed()) shutdownWin.close();
+    shutdownWin = new BrowserWindow({
+      width: 380, height: 340, resizable: false, minimizable: false, maximizable: false,
+      title: '即将关机', alwaysOnTop: true,
+      webPreferences: {
+        preload: path.join(__dirname, '..', 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+    shutdownWin.setIcon(getIcon());
+    if (process.platform !== 'darwin') shutdownWin.removeMenu();
+    shutdownWin.loadFile(path.join(__dirname, '..', 'renderer', 'shutdown.html'));
+    shutdownWin.webContents.on('did-finish-load', () => {
+      if (shutdownWin && !shutdownWin.isDestroyed()) {
+        shutdownWin.webContents.send('theme:set', currentTheme);
+        shutdownWin.webContents.send('shutdown:tick', { left: SHUTDOWN_SECONDS, source });
+      }
+    });
+    shutdownWin.on('closed', () => { shutdownWin = null; });
+  } catch (e) {
+    logger.warn('[关机] 倒计时窗口打开失败，仍会按倒计时关机', e.message);
+    shutdownWin = null;
+  }
+
+  if (shutdownTimer) clearInterval(shutdownTimer);
+  let left = SHUTDOWN_SECONDS;
+  shutdownTimer = setInterval(() => {
+    left = Math.max(0, left - 1);
+    if (shutdownWin && !shutdownWin.isDestroyed()) {
+      shutdownWin.webContents.send('shutdown:tick', { left, source });
+    }
+    if (left <= 0 && shutdownTimer) {
+      clearInterval(shutdownTimer);
+      shutdownTimer = null;
+      doShutdownNow(source);
+    }
+  }, 1000);
+}
+
+function cancelShutdown() {
+  if (shutdownTimer) { clearInterval(shutdownTimer); shutdownTimer = null; }
+  if (shutdownWin && !shutdownWin.isDestroyed()) {
+    shutdownWin.webContents.send('shutdown:canceled');
+    shutdownWin.close();
+  }
+  shutdownWin = null;
+  logger.info('[关机] 已取消倒计时，不执行关机');
+  pushNotice({ type: 'shutdown', title: '已取消关机', body: '你选择了不关机，定时说说已发送成功。' });
 }
 
 // ---------- 应用内通知中心 ----------
@@ -586,6 +739,14 @@ function pushNotice(opts) {
   try { r = notifications.add(opts); } catch (e) { logger.warn('[通知中心] 写入异常:', e.message); }
   broadcastNotifChanged();
   return r;
+}
+
+// 开机自动登录微信/QQ：启动时检测一次，只在开关打开时执行
+function runAutoLoginOnce() {
+  return autoLogin.runOnce({
+    logger,
+    notify: (opts) => pushNotice(opts)
+  }).catch((e) => logger.warn('[自动登录] 执行异常:', e.message));
 }
 
 // 百宝囊：启动后和每隔几小时检查一次，距上次导出满 7 天就写安装目录。
@@ -842,13 +1003,16 @@ function applyAutoStart(enabled) {
     const settings = app.getLoginItemSettings();
     const args = Array.isArray(settings.args) ? settings.args : [];
     const hasFlag = args.includes('--autostart');
-    // 开关变化，或已开启但缺少静默启动参数时，都重写一次注册表项
-    if (settings.openAtLogin !== !!enabled || (!!enabled && !hasFlag)) {
+    const changed = settings.openAtLogin !== !!enabled || (!!enabled && !hasFlag);
+    // 开启时每次都重写一次：客户端搬到新目录后，注册表里的启动路径也要跟着校正。
+    if (changed || !!enabled) {
       app.setLoginItemSettings({
         openAtLogin: !!enabled,
         args: enabled ? ['--autostart'] : []
       });
-      logger.info('[开机自启] 已设为 ' + (enabled ? '开启（后台静默启动）' : '关闭'));
+      logger.info(changed
+        ? '[开机自启] 已设为 ' + (enabled ? '开启（后台静默启动）' : '关闭')
+        : '[开机自启] 已校正启动路径');
     }
   } catch (e) {
     logger.warn('[开机自启] 设置失败:', e.message);
@@ -858,6 +1022,9 @@ function applyAutoStart(enabled) {
 function applySettings(settings) {
   const before = store.load();
   const candidate = { ...before, ...settings, sender: { ...before.sender, ...((settings && settings.sender) || {}) } };
+  // 调度相关项变化时重新生成今天的精确执行时间；只改文案等不重新摇号
+  if (scheduleChanged(before, candidate)) candidate.nextRunAt = '';
+  candidate.nextRunAt = candidate.enabled ? ensureRunTarget(candidate).toISOString() : '';
   const shortcuts = applyShortcuts(candidate);
   // 注册失败的快捷键不写入设置，避免界面显示与实际生效值不一致
   const effective = { ...candidate };
@@ -872,13 +1039,13 @@ function applySettings(settings) {
   if (failed) applyShortcuts(saved.settings);
   setAppMenu();
   broadcastTheme(resolveTheme(saved.settings));
-  if (saved.settings.enabled) scheduler.reschedule(saved.settings.time);
+  if (saved.settings.enabled && saved.settings.nextRunAt) scheduler.start(new Date(saved.settings.nextRunAt));
   else scheduler.stop();
   applyAutoStart(saved.settings.autoStart);
   setupSoftwareWatch(saved.settings.softwareWatch || 'off');
   // 同步 Windows 兜底计划任务：时间/开关跟随客户端设置
   try { fallback.sync(saved.settings); } catch (e) { logger.warn('[兜底任务] 同步失败:', e.message); }
-  return { ...saved, shortcuts };
+  return { ...saved, shortcuts, settings: withRuntimeInfo(saved.settings) };
 }
 
 app.whenReady().then(() => {
@@ -887,11 +1054,17 @@ app.whenReady().then(() => {
   setAppMenu();
   createWindow();
   createTray();
-  const settings = store.load();
+  let settings = store.load();
+  // 启动时确保今天有精确执行时间；若已过期则生成明天的时间
+  if (settings.enabled) {
+    const target = ensureRunTarget(settings);
+    const saved = saveRunTarget(settings, target);
+    if (saved.ok) settings = saved.settings;
+  }
   broadcastTheme(resolveTheme(settings));
   startThemeTimer();
   applyShortcuts(settings);
-  if (settings.enabled) scheduler.start(settings.time);
+  if (settings.enabled && settings.nextRunAt) scheduler.start(new Date(settings.nextRunAt));
   applyAutoStart(settings.autoStart);
   setupSoftwareWatch(settings.softwareWatch || 'off');
   // 新设备安装后首次启动即注册兜底任务，之后每次启动同步最新设置
@@ -907,6 +1080,8 @@ app.whenReady().then(() => {
   if (settings.autoCheckUpdate) setTimeout(() => checkUpdateAndNotify(true), 3000);
   // 自检会跑多个 Python 子进程，延后执行避免拖慢窗口显示
   setTimeout(() => startupEnvGuide(), 6000);
+  // 开机自动登录微信/QQ：延迟 8 秒，等微信/QQ 开机自启先起来再检测
+  if (settings.autoLoginApps) setTimeout(() => runAutoLoginOnce(), 8000);
   // 消息中心：仅当「上次关闭后产生了新通知且仍未读」时弹窗；陈年未读只在角标显示
   setTimeout(() => {
     try {
@@ -926,7 +1101,7 @@ app.on('will-quit', () => {
   }
 });
 
-ipcMain.handle('settings:get', () => store.load());
+ipcMain.handle('settings:get', () => withRuntimeInfo(store.load()));
 ipcMain.handle('settings:save', (_e, settings) => applySettings(settings));
 
 // 截图页改动延迟、模式时轻量保存，不触发整套设置流程
@@ -949,6 +1124,7 @@ ipcMain.on('calculator:open', () => openCalculator());
 ipcMain.on('clipboard:open', () => openClipboardWindow());
 // 消息中心
 ipcMain.on('notif:open', () => openNotificationWindow());
+ipcMain.on('shutdown:cancel', () => cancelShutdown());
 ipcMain.handle('notif:list', () => notifications.list());
 ipcMain.handle('notif:unread', () => ({ ok: true, unread: notifications.unreadCount() }));
 ipcMain.handle('notif:mark-read', (_e, id) => {
@@ -997,12 +1173,37 @@ ipcMain.on('clipboard:hide', () => hideClipboardWindow());
 ipcMain.handle('shell:open-path', async (_e, p) => {
   if (typeof p !== 'string' || !p) return { ok: false, reason: '路径为空' };
   try {
+    if (!fs.existsSync(p)) return { ok: false, reason: '原文件已不存在或已被移动' };
     const err = await shell.openPath(p);
-    return err ? { ok: false, reason: err } : { ok: true };
+    return err ? { ok: false, reason: describeShellError(err) } : { ok: true };
   } catch (e) {
-    return { ok: false, reason: e.message };
+    return { ok: false, reason: describeShellError(e.message) };
   }
 });
+// 在资源管理器里打开并选中该文件/文件夹（不启动应用本身）
+function describeShellError(err) {
+  const s = String(err || '');
+  if (/does not exist|no such file|not found/i.test(s)) return '原文件已不存在或已被移动';
+  if (/denied|access/i.test(s)) return '没有权限访问该路径';
+  if (/empty/i.test(s)) return '路径为空';
+  return '无法打开：' + s;
+}
+ipcMain.handle('shell:reveal-in-folder', async (_e, p) => {
+  if (typeof p !== 'string' || !p) return { ok: false, reason: '路径为空' };
+  try {
+    if (!fs.existsSync(p)) return { ok: false, reason: '原文件已不存在或已被移动' };
+    const err = await shell.showItemInFolder(p);
+    return err ? { ok: false, reason: describeShellError(err) } : { ok: true };
+  } catch (e) {
+    return { ok: false, reason: describeShellError(e.message) };
+  }
+});
+// 数据与备份：备份 / 恢复 / 排查包 / 打开数据文件夹
+ipcMain.handle('data:folder', () => dataBackup.dataFolderPath());
+ipcMain.handle('data:open-folder', () => dataBackup.openDataFolder());
+ipcMain.handle('data:backup', () => dataBackup.createBackup());
+ipcMain.handle('data:restore', () => dataBackup.restoreBackup());
+ipcMain.handle('data:diagnostic', () => dataBackup.exportDiagnostic());
 // 打开路径所在的文件夹（只进目录，不启动文件本身）：从路径里剥出目录部分再打开
 ipcMain.handle('shell:open-containing-folder', async (_e, p) => {
   if (typeof p !== 'string' || !p) return { ok: false, reason: '路径为空' };
@@ -1106,11 +1307,56 @@ ipcMain.handle('theme:get', () => currentTheme);
 ipcMain.on('theme:changed', (_e, theme) => {
   broadcastTheme(theme === 'dark' ? 'dark' : 'light');
 });
+ipcMain.handle('auto-login:run', () => runAutoLoginOnce());
+
+// QQ 机器人：握手拿 openid / 发测试消息。AppSecret 只在内存中使用，不回传给渲染层。
+let qqBotHandshakeCancel = null;
+ipcMain.handle('qqbot:handshake', async (_e, payload) => {
+  const s = store.load();
+  const appId = (payload && payload.appId) || s.qqBotAppId;
+  const appSecret = (payload && payload.appSecret) || s.qqBotAppSecret;
+  if (!appId || !appSecret) return { ok: false, error: '请先填写 AppID 和 AppSecret 并保存设置' };
+  const r = await qqBot.handshake({
+    appId, appSecret, logger,
+    onProgress: (text) => { if (win && !win.isDestroyed()) win.webContents.send('qqbot:progress', text); }
+  });
+  qqBotHandshakeCancel = r.cancel || null;
+  if (r.ok) {
+    // 把界面上同时填写的开关状态一并落库，避免用户没点「保存设置」导致推送没真正开启
+    const pushWanted = payload && typeof payload.qqBotPush === 'boolean' ? payload.qqBotPush : s.qqBotPush;
+    const saved = store.save({
+      ...s, qqBotPush: pushWanted,
+      qqBotAppId: String(appId), qqBotAppSecret: String(appSecret), qqBotOpenid: r.openid
+    });
+    if (!saved.ok) return { ok: false, error: 'OpenID 已获取，但保存失败：' + saved.error };
+    logger.info('[QQ机器人] 握手成功，OpenID 已保存');
+  }
+  return { ok: !!r.ok, error: r.error, openid: r.ok ? r.openid : undefined };
+});
+ipcMain.handle('qqbot:handshake-cancel', () => {
+  if (qqBotHandshakeCancel) { try { qqBotHandshakeCancel(); } catch (e) { /* ignore */ } qqBotHandshakeCancel = null; }
+  return { ok: true };
+});
+ipcMain.handle('qqbot:test', async () => {
+  const s = store.load();
+  if (!s.qqBotPush) return { ok: false, error: '请先开启「发说说结果推送到 QQ」并保存设置' };
+  return qqBot.sendText({
+    appId: s.qqBotAppId, appSecret: s.qqBotAppSecret, openid: s.qqBotOpenid,
+    text: '【不停、百宝箱】测试消息\n如果你收到这条，说明 QQ 机器人推送已配置成功。', logger
+  });
+});
+ipcMain.handle('qqbot:clear', () => {
+  const s = store.load();
+  const saved = store.save({ ...s, qqBotOpenid: '', qqBotAppSecret: '' });
+  return saved.ok ? { ok: true } : { ok: false, error: saved.error };
+});
 ipcMain.handle('task:run-now', () => runTask(true));
 ipcMain.handle('task:login', () => qzone.login(store.load()));
 ipcMain.handle('task:last', () => lastResult);
 ipcMain.handle('env:check', () => qzone.checkEnvironment(store.load()));
-ipcMain.handle('env:install', () => qzone.installDependencies(store.load()));
+ipcMain.handle('env:install', () => qzone.installDependencies(store.load(), (progress) => {
+  if (win && !win.isDestroyed()) win.webContents.send('env:install-progress', progress);
+}));
 ipcMain.handle('fallback:status', () => fallback.status());
 ipcMain.handle('fallback:repair', () => fallback.sync(store.load()));
 ipcMain.handle('update:check', () => checkUpdateAndNotify(false));

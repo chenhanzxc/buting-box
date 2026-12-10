@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { app, ipcMain, nativeImage, ClipboardItem } = require('electron');
 const logger = require('./logger');
+const { decodeClipboardPaths, encodeGbk } = require('./win-encoding');
 
 const MAX_ITEMS = 50;
 const POLL_MS = 1000;
@@ -62,7 +63,17 @@ function load() {
       height: it.height || 0,
       files: Array.isArray(it.files) ? it.files : [],
       at: it.at || Date.now()
-    }))
+    })).filter((it) => {
+      // 旧版本把 GBK 路径当 UTF-8 读，存下了不可逆的乱码记录；启动时一次性清掉这类文件条目。
+      if (it.type !== 'files') return true;
+      const good = (it.files || []).filter((f) => {
+        const p = String((f && f.path) || '');
+        return p && !p.includes('\uFFFD');
+      });
+      if (!good.length) return false;
+      it.files = good;
+      return true;
+    })
   };
 }
 
@@ -75,12 +86,11 @@ function parseUriList(raw) {
   for (const line of String(raw).split(/\r?\n/)) {
     const s = line.trim();
     if (!s || s.startsWith('#')) continue;
-    try {
-      const u = decodeURIComponent(s);
-      if (u.startsWith('file:///')) out.push(u.slice(8).replace(/\//g, '\\'));
-      else if (u.startsWith('file://')) out.push(u.slice(7).replace(/\//g, '\\'));
-      else if (isPathLike(u)) out.push(u);
-    } catch (e) { /* 跳过非法行 */ }
+    let u = s;
+    try { u = decodeURIComponent(s); } catch (e) { /* 路径里含裸 % 时保留原串 */ }
+    if (u.startsWith('file:///')) out.push(u.slice(8).replace(/\//g, '\\'));
+    else if (u.startsWith('file://')) out.push(u.slice(7).replace(/\//g, '\\'));
+    else if (isPathLike(u)) out.push(u);
   }
   return out.slice(0, 50);
 }
@@ -89,21 +99,21 @@ async function readItemContent(item) {
   const types = Array.isArray(item.types) ? item.types : [];
   const result = { files: [], image: null, text: '' };
 
-  // 文件：Windows 原生 FileName 格式最准确，uri-list 作为兜底
-  const fileNameType = types.find((t) => t.toLowerCase() === FILE_NAME_TYPE.toLowerCase());
-  if (fileNameType) {
+  // 文件：优先 text/uri-list（UTF-8 + URL 编码，中文路径可靠）；
+  // FileName 格式在中文 Windows 上是 GBK 字节，按 UTF-8 读会乱码，仅作为兜底并走专用解码。
+  const uriType = types.find((t) => /uri-list/i.test(t));
+  if (uriType) {
     try {
-      const blob = await item.getType(fileNameType);
-      const raw = Buffer.from(await blob.arrayBuffer()).toString('utf8');
-      result.files = raw.split('\0').map((s) => s.trim()).filter(isPathLike).slice(0, 50);
+      const blob = await item.getType(uriType);
+      result.files = parseUriList(Buffer.from(await blob.arrayBuffer()).toString('utf8'));
     } catch (e) { /* ignore */ }
   }
   if (!result.files.length) {
-    const uriType = types.find((t) => /uri-list/i.test(t));
-    if (uriType) {
+    const fileNameType = types.find((t) => t.toLowerCase() === FILE_NAME_TYPE.toLowerCase());
+    if (fileNameType) {
       try {
-        const blob = await item.getType(uriType);
-        result.files = parseUriList(Buffer.from(await blob.arrayBuffer()).toString('utf8'));
+        const blob = await item.getType(fileNameType);
+        result.files = decodeClipboardPaths(Buffer.from(await blob.arrayBuffer()), isPathLike).slice(0, 50);
       } catch (e) { /* ignore */ }
     }
   }
@@ -200,10 +210,12 @@ async function writeClipboardItem(item) {
       .slice(0, 50);
     if (!valid.length) return { ok: false, reason: '没有文件' };
     try {
-      const uri = valid.map((p) => 'file:///' + p.replace(/\\/g, '/')).join('\r\n');
+      // uri-list 里的中文必须 URL 编码，否则部分程序按 UTF-8 读到裸字节
+      const uri = valid.map((p) => 'file:///' + encodeURI(p.replace(/\\/g, '/'))).join('\r\n');
       const parts = { 'text/uri-list': new Blob([uri], { type: 'text/uri-list' }) };
       try {
-        parts[FILE_NAME_TYPE] = new Blob([Buffer.from(valid.join('\0') + '\0', 'utf8')], { type: FILE_NAME_TYPE });
+        // FileName 按系统原生 GBK 写回，其他程序粘贴时中文路径才不会乱码
+        parts[FILE_NAME_TYPE] = new Blob([encodeGbk(valid.join('\0') + '\0')], { type: FILE_NAME_TYPE });
       } catch (e) { /* 某些版本不接受自定义类型，只用 uri-list */ }
       await clip.write([new ClipboardItem(parts)]);
       suppressKey = 'f:' + valid.join('|');

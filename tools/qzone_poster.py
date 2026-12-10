@@ -109,7 +109,7 @@ def ensure_login(page) -> bool:
                 page.wait_for_timeout(1000)
                 count = avatars.count()
         if count == 0:
-            log.warning("登录框内未找到可点击头像（页面可能只提供扫码登录，请复用已登录的浏览器配置目录）")
+            log.warning("登录页只提供扫码登录，没有可点击的客户端头像；请在百宝箱点『登录一次』用手机 QQ 扫码授权")
             return False
         avatars.first.click(timeout=10000)
         log.info("已点击快捷登录头像（共发现 %d 个候选）", count)
@@ -352,7 +352,7 @@ def check() -> None:
                     log.warning(msg)
                     print(msg)
                 else:
-                    msg = "登录未完成，请确认电脑 QQ 已自动登录"
+                    msg = "QQ 空间未登录，请在百宝箱点『登录一次』扫码授权"
                     log.error(msg)
                     print(msg)
             except Exception as exc:
@@ -381,7 +381,7 @@ def dry_run(with_image: bool = False) -> None:
                 page = context.pages[0] if context.pages else context.new_page()
                 page.set_default_timeout(15000)
                 if not ensure_login(page):
-                    raise RuntimeError("登录未完成")
+                    raise RuntimeError("QQ 空间未登录，请在百宝箱点『登录一次』扫码授权")
                 editor = find_editor(page)
                 if editor is None:
                     raise RuntimeError("未找到输入框")
@@ -439,7 +439,7 @@ def post(with_image: bool = True) -> None:
                 page.set_default_timeout(15000)
 
                 if not ensure_login(page):
-                    raise RuntimeError("登录未完成，请确认电脑 QQ 已自动登录")
+                    raise RuntimeError("QQ 空间未登录。请打开百宝箱 → 早睡说说 → 点『登录一次』，用手机 QQ 扫码授权后再发（只需一次，登录态会保存在本机）")
 
                 editor = find_editor(page)
                 if editor is None:
@@ -527,39 +527,59 @@ def post_random_delay(min_minutes: int = 1, max_minutes: int = 59, with_image: b
 def login_once() -> None:
     """打开浏览器引导完成一次登录，登录态保存在配置目录，供后续发布复用。"""
     log.info("======== 登录引导开始 ========")
-    context = None
     try:
         with sync_playwright() as playwright:
-            context = _open_context(playwright)
-            page = context.pages[0] if context.pages else context.new_page()
-            page.set_default_timeout(15000)
-            page.goto(QZONE_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(3000)
-            if _is_logged_in(page):
-                print("已经处于登录态，无需操作")
-                log.info("登录引导：已经处于登录态")
-                return
-            print("请在打开的浏览器里完成登录：")
-            print("  1. 若出现『访问此设备上的其他应用和服务』提示，点【允许】")
-            print("  2. 在手机 QQ 上点【授权登录】")
-            print("完成后这里会自动继续，请勿关闭浏览器窗口。")
-            deadline = time.time() + 300
-            while time.time() < deadline:
-                page.wait_for_timeout(2000)
+            context = None
+            try:
+                context = _open_context(playwright)
+                page = context.pages[0] if context.pages else context.new_page()
+                page.set_default_timeout(15000)
+                page.goto(QZONE_URL, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(3000)
                 if _is_logged_in(page):
-                    print("登录成功，登录态已保存，可以关闭窗口了")
-                    log.info("登录引导完成，登录态已保存到配置目录")
+                    print("已经处于登录态，无需操作")
+                    log.info("登录引导：已经处于登录态")
                     return
-            raise RuntimeError("5 分钟内未完成登录，请重试")
+                print("请在打开的浏览器里完成登录：")
+                print("  1. 页面若出现二维码，用手机 QQ 扫一扫并确认登录；若出现客户端头像，点它再在手机 QQ 点授权")
+                print("  2. 若出现『访问此设备上的其他应用和服务』提示，点【允许】")
+                print("完成后这里会自动继续，请勿关闭浏览器窗口。")
+                deadline = time.time() + 300
+                while time.time() < deadline:
+                    page.wait_for_timeout(2000)
+                    if _is_logged_in(page):
+                        # 刚跳进空间时 cookie 可能还在写入，立刻关浏览器会丢失登录态；
+                        # 再留几秒并二次确认，让持久化上下文把 cookie 完整落盘。
+                        print("登录成功，正在保存登录态，请勿关闭浏览器……")
+                        log.info("登录引导：检测到已进入空间，等待 cookie 落盘")
+                        stable = True
+                        for _ in range(3):
+                            page.wait_for_timeout(2000)
+                            if not _is_logged_in(page):
+                                stable = False
+                                break
+                        if not stable:
+                            log.warning("登录态不稳定，继续等待")
+                            continue
+                        print("登录态已保存，浏览器即将自动关闭")
+                        log.info("登录引导完成，登录态已保存到配置目录")
+                        page.wait_for_timeout(2000)
+                        return
+                raise RuntimeError("5 分钟内未完成登录，请重试")
+            finally:
+                # 关键：必须在 with sync_playwright() 退出（Playwright stop）之前 close，
+                # 否则 PersistentContext 来不及把 cookie 写回磁盘，下次打开又要扫码。
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception as exc:
+                        log.warning("关闭登录浏览器失败: %s", exc)
     except SystemExit:
         raise
     except Exception as exc:
         log.exception("登录引导失败（含浏览器启动）: %s", exc)
         print(f"登录引导失败: {exc}")
         raise SystemExit(1)
-    finally:
-        if context is not None:
-            context.close()
     log.info("======== 登录引导结束 ========")
 
 

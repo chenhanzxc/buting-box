@@ -1,7 +1,7 @@
 {
   "name": "buting-box",
-  "version": "0.2.0",
-  "description": "不停、的百宝箱 - 个人客户端工具箱",
+  "version": "0.2.1",
+  "description": "不停、百宝箱 - 个人客户端工具箱",
   "main": "src/main/main.js",
   "author": "不停",
   "license": "MIT",
@@ -16,7 +16,7 @@
   },
   "build": {
     "appId": "com.buting.box",
-    "productName": "不停的百宝箱",
+    "productName": "不停、百宝箱",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -44,7 +44,7 @@
       "include": "build/installer.nsh",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "不停的百宝箱"
+      "shortcutName": "不停、百宝箱"
     },
     "publish": []
   }

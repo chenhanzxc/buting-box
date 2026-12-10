@@ -9,6 +9,7 @@ const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 const { app, shell } = require('electron');
 const logger = require('./logger');
+const { decodeWinOutput } = require('./win-encoding');
 
 const UNINSTALL_KEYS = [
   'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
@@ -26,9 +27,9 @@ function queryEntries() {
   for (const hiveKey of UNINSTALL_KEYS) {
     let out = '';
     try {
-      out = execFileSync('reg', ['query', hiveKey, '/s'], {
-        encoding: 'utf8', timeout: 15000, windowsHide: true, maxBuffer: 16 * 1024 * 1024
-      });
+      out = decodeWinOutput(execFileSync('reg', ['query', hiveKey, '/s'], {
+        encoding: 'buffer', timeout: 15000, windowsHide: true, maxBuffer: 16 * 1024 * 1024
+      }));
     } catch (e) {
       continue; // 某些键不存在时 reg 返回非零，属正常
     }

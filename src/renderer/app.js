@@ -113,6 +113,58 @@ function toast(message) {
   toast.timer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+async function refreshDataFolderPath() {
+  try {
+    const r = await window.box.dataFolder();
+    const el = $('data-folder-path');
+    if (!el) return;
+    if (r && r.ok && r.path) { el.textContent = r.path; el.title = r.path; }
+    else { el.textContent = '—'; el.title = '—'; }
+  } catch (e) { /* 路径展示失败不影响其他设置 */ }
+}
+
+function formatRunAt(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleString('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function formatClock(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return '';
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function updateNextRunHint(s) {
+  // 总览「模块 01」卡片：一行同时承载执行时刻 / 今日已发 / 暂停状态
+  const ov = $('ov-time');
+  if (ov) {
+    if (!s.enabled) ov.textContent = '已暂停';
+    else if (s.sentToday) ov.textContent = '今日已发';
+    else ov.textContent = formatClock(s.nextRunAt) || s.time || '--:--';
+  }
+  const el = $('q-next-run');
+  if (!el) return;
+  if (!s.enabled) { el.textContent = '定时任务已暂停'; return; }
+  const label = formatRunAt(s.nextRunAt);
+  if (s.sentToday) {
+    const d = s.nextRunAt ? new Date(s.nextRunAt) : null;
+    const stillToday = d && !isNaN(d.getTime()) && d.toDateString() === new Date().toDateString();
+    el.textContent = label && !stillToday ? `今日已发送；下次计划：${label} 执行` : '今日已发送；下次计划生成中';
+    return;
+  }
+  el.textContent = label ? `今日计划：${label} 执行（随机延时已预生成）` : '今日计划：正在生成执行时间…';
+}
+
 function fillForms(s) {
   $('q-enabled').checked = !!s.enabled;
   $('q-time').value = s.time || '23:00';
@@ -131,6 +183,13 @@ function fillForms(s) {
   $('s-update').checked = !!s.autoCheckUpdate;
   $('s-tray').checked = !!s.minimizeToTray;
   $('s-notify').checked = !!s.notifyOnSend;
+  $('s-autologin').checked = !!s.autoLoginApps;
+  if ($('s-qqbot-push')) {
+    $('s-qqbot-push').checked = !!s.qqBotPush;
+    $('s-qqbot-appid').value = s.qqBotAppId || '';
+    $('s-qqbot-secret').value = ''; // 密钥不回显，留空表示不修改
+    $('qqbot-status').textContent = s.qqBotOpenid ? '已绑定（OpenID 已保存）' : '未绑定';
+  }
   $('s-backup-dir').value = s.backupDir || '';
   themeMode = ['light', 'dark', 'auto'].includes(s.themeMode) ? s.themeMode : (s.theme === 'dark' ? 'dark' : 'light');
   themeTime = normalizeThemeTime(s.themeTime);
@@ -143,7 +202,6 @@ function fillForms(s) {
   document.querySelectorAll('#capture-delay button').forEach((b) => b.classList.toggle('active', Number(b.dataset.delay) === captureDelay));
   updateCaptureDelayNote();
 
-  $('ov-time').textContent = s.time || '--:--';
   $('ov-message').textContent = s.message || '--';
   $('ov-state').textContent = s.enabled ? '已启用' : '已暂停';
   $('hero-state').textContent = s.enabled ? '运行中' : '已暂停';
@@ -151,6 +209,7 @@ function fillForms(s) {
   $('hero-message').textContent = s.message || '--';
   $('hero-dot').classList.toggle('on', !!s.enabled);
   $('ov-hero').classList.toggle('on', !!s.enabled);
+  updateNextRunHint(s);
 }
 
 function gatherQzone() {
@@ -183,6 +242,12 @@ function gatherSettings() {
     autoCheckUpdate: $('s-update').checked,
     minimizeToTray: $('s-tray').checked,
     notifyOnSend: $('s-notify').checked,
+    autoLoginApps: $('s-autologin').checked,
+    qqBotPush: $('s-qqbot-push') ? $('s-qqbot-push').checked : !!settings.qqBotPush,
+    qqBotAppId: $('s-qqbot-appid') ? $('s-qqbot-appid').value.trim() : settings.qqBotAppId,
+    // AppSecret 界面不回显；留空表示保留已保存的密钥
+    qqBotAppSecret: ($('s-qqbot-secret') && $('s-qqbot-secret').value.trim())
+      ? $('s-qqbot-secret').value.trim() : (settings.qqBotAppSecret || ''),
     softwareWatch: getSoftwareWatch(),
     backupDir: $('s-backup-dir').value.trim()
   };
@@ -381,6 +446,8 @@ let currentToolDraftKey = 'tool-draft:new';
 const TOOL_PAGE_SIZE = 10;
 let toolPage = 1;
 let toolTotalFiltered = 0;
+let toolSortField = localStorage.getItem('tool-sort-field') === 'uses' ? 'uses' : 'added';
+let toolSortDesc = localStorage.getItem('tool-sort-desc') !== 'asc';
 let uninstallCtx = null; // { tool, entry, residue }
 const TOOL_DRAFT_FIELDS = ['name', 'category', 'purpose', 'path', 'tags', 'note', 'icon'];
 
@@ -447,6 +514,17 @@ function toolIconHtml(t) {
   return `<span class="tool-icon fallback">${escapeHtml(initial)}</span>`;
 }
 
+function updateToolSortUI() {
+  document.querySelectorAll('#tool-sort-field button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.sort === toolSortField);
+  });
+  const dir = $('tool-sort-dir');
+  if (dir) {
+    dir.textContent = toolSortDesc ? '↓ 倒序' : '↑ 正序';
+    dir.title = toolSortDesc ? '当前倒序，点击切换为正序' : '当前正序，点击切换为倒序';
+  }
+}
+
 function formatUsedAt(ts) {
   if (!ts) return '从未';
   const d = new Date(ts);
@@ -469,7 +547,12 @@ async function refreshTools() {
     // 只按用户可见的名称/用途/分类搜索；路径、备注、标签不参与，避免搜 l 命中路径含 l 的软件
     const hay = [t.name, t.purpose, t.category, t.uninstalled ? '已卸载' : ''].join(' ').toLowerCase();
     return (!cat || t.category === cat) && (!kw || hay.includes(kw));
-  }).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)); // 默认按加入百宝囊时间倒序，新加的排最前
+  }).sort((a, b) => {
+    const va = toolSortField === 'uses' ? (Number(a.uses) || 0) : (Number(a.addedAt) || 0);
+    const vb = toolSortField === 'uses' ? (Number(b.uses) || 0) : (Number(b.addedAt) || 0);
+    if (va === vb) return (Number(b.addedAt) || 0) - (Number(a.addedAt) || 0); // 同值时新加的在前
+    return toolSortDesc ? vb - va : va - vb;
+  });
 
   toolTotalFiltered = shown.length;
   $('tool-count').textContent = `共 ${toolsData.length} 个工具` + (shown.length !== toolsData.length ? `，当前显示 ${shown.length} 个` : '');
@@ -483,6 +566,7 @@ async function refreshTools() {
       <td><div class="tt-tool">${toolIconHtml(t)}<strong class="tt-name" data-act="name" title="${escapeHtml(t.name)}（点击打开${t.path && !/^https?:\/\//i.test(t.path) ? '所在文件夹' : '网址'}）">${escapeHtml(clipText(t.name, 10))}</strong></div></td>
       <td>${t.category ? `<span class="badge teal" title="${escapeHtml(t.category)}">${escapeHtml(clipText(t.category, 10))}</span>` : '<span class="tt-muted" title="未分类">—</span>'}</td>
       <td>${t.purpose ? `<span title="${escapeHtml(t.purpose)}">${escapeHtml(clipText(t.purpose, 10))}</span>` : '<span class="tt-muted">未填写</span>'}</td>
+      <td><span class="tt-uses" title="${t.usedAt ? `最近使用：${escapeHtml(formatUsedAt(t.usedAt))}` : '从未启动'}">${Number(t.uses) || 0}</span></td>
       <td><div class="tt-actions">
         ${t.uninstalled ? `
         <button class="ghost tiny" disabled title="该软件已卸载">已卸载</button>
@@ -492,7 +576,7 @@ async function refreshTools() {
         <button class="ghost tiny danger" data-act="uninstall">卸载</button>
         <button class="ghost tiny danger" data-act="del">删除</button>`}
       </div></td>
-    </tr>`).join('') : `<tr><td colspan="4"><p class="empty">${toolsData.length ? '没有匹配的工具，换个关键词试试。' : '还没有工具。点「添加工具」记下第一个吧。'}</p></td></tr>`;
+    </tr>`).join('') : `<tr><td colspan="5"><p class="empty">${toolsData.length ? '没有匹配的工具，换个关键词试试。' : '还没有工具。点「添加工具」记下第一个吧。'}</p></td></tr>`;
 
   $('tool-pagination').innerHTML = `
     <span class="pg-info">共 ${shown.length} 条 · 第 ${toolPage}/${totalPages} 页 · 每页 ${TOOL_PAGE_SIZE} 条</span>
@@ -722,6 +806,22 @@ function bindToolEvents() {
   });
   $('tool-search').addEventListener('input', () => { toolPage = 1; refreshTools(); });
   $('tool-category').addEventListener('change', () => { toolPage = 1; refreshTools(); });
+  $('tool-sort-field').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sort]');
+    if (!btn || btn.dataset.sort === toolSortField) return;
+    toolSortField = btn.dataset.sort;
+    try { localStorage.setItem('tool-sort-field', toolSortField); } catch (_) { /* ignore */ }
+    toolPage = 1;
+    updateToolSortUI();
+    refreshTools();
+  });
+  $('tool-sort-dir').addEventListener('click', () => {
+    toolSortDesc = !toolSortDesc;
+    try { localStorage.setItem('tool-sort-desc', toolSortDesc ? 'desc' : 'asc'); } catch (_) { /* ignore */ }
+    updateToolSortUI();
+    refreshTools();
+  });
+  updateToolSortUI();
   $('tool-pagination').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-pg]');
     if (!btn || btn.disabled) return;
@@ -895,6 +995,82 @@ function bindSoftwareEvents() {
     await refreshTools();
     toast(`已添加 ${r.added} 个软件到百宝囊`);
   });
+  $('autologin-run').addEventListener('click', async () => {
+    const btn = $('autologin-run');
+    const out = $('autologin-result');
+    btn.disabled = true; btn.textContent = '检测中…';
+    out.style.display = 'block'; out.textContent = '正在检测微信 / QQ…';
+    try {
+      const r = await window.box.autoLoginRun();
+      if (!r || !r.ok) { out.textContent = '检测失败：' + ((r && r.error) || '未知原因'); return; }
+      const label = { 'logged-in': '已登录', login: '停在登录界面', 'not-running': '未启动', unknown: '状态未知' };
+      const wx = r.weixin || {};
+      const qq = r.qq || {};
+      out.textContent = `微信：${label[wx.state] || wx.state || '未知'}${wx.minimized ? '（已收进托盘）' : ''}${wx.note ? ' · ' + wx.note : ''}\nQQ：${label[qq.state] || qq.state || '未知'}${qq.minimized ? '（已收进托盘）' : ''}${qq.note ? ' · ' + qq.note : ''}`;
+      toast('微信 / QQ 检测完成');
+    } catch (e) {
+      out.textContent = '检测异常：' + e.message;
+    } finally {
+      btn.disabled = false; btn.textContent = '立即检测并登录';
+    }
+  });
+  // QQ 机器人：握手拿 OpenID
+  if (window.box.onQQBotProgress) {
+    window.box.onQQBotProgress((text) => {
+      const out = $('qqbot-result');
+      if (out) { out.style.display = 'block'; out.textContent = text; }
+    });
+  }
+  $('qqbot-handshake').addEventListener('click', async () => {
+    const btn = $('qqbot-handshake');
+    const out = $('qqbot-result');
+    btn.disabled = true; btn.textContent = '等待中…';
+    out.style.display = 'block';
+    out.textContent = '正在连接 QQ 网关…请在 QQ 里给机器人发一条任意消息（3 分钟内）。';
+    try {
+      const payload = {
+        appId: $('s-qqbot-appid').value.trim(),
+        appSecret: $('s-qqbot-secret').value.trim() || '',
+        qqBotPush: $('s-qqbot-push').checked
+      };
+      const r = await window.box.qqBotHandshake(payload);
+      if (r && r.ok) {
+        out.textContent = '绑定成功！已获取你的 QQ OpenID，之后发说说结果会自动推送到你的 QQ 单聊。';
+        $('qqbot-status').textContent = '已绑定（OpenID 已保存）';
+        $('s-qqbot-secret').value = '';
+        toast('QQ 机器人已绑定');
+      } else {
+        out.textContent = '绑定失败：' + ((r && r.error) || '未知原因');
+      }
+    } catch (e) {
+      out.textContent = '绑定异常：' + e.message;
+    } finally {
+      btn.disabled = false; btn.textContent = '获取我的 QQ';
+    }
+  });
+  $('qqbot-test').addEventListener('click', async () => {
+    const out = $('qqbot-result');
+    out.style.display = 'block'; out.textContent = '正在发送测试消息…';
+    try {
+      const r = await window.box.qqBotTest();
+      out.textContent = (r && r.ok)
+        ? '测试消息已发送，请到 QQ 查收。'
+        : '发送失败：' + ((r && r.error) || '未知原因');
+    } catch (e) {
+      out.textContent = '发送异常：' + e.message;
+    }
+  });
+  $('qqbot-clear').addEventListener('click', async () => {
+    const out = $('qqbot-result');
+    try {
+      await window.box.qqBotClear();
+      $('qqbot-status').textContent = '未绑定';
+      out.style.display = 'block'; out.textContent = '已清除 QQ 绑定和 AppSecret，请重新填写并握手。';
+      toast('已清除 QQ 机器人绑定');
+    } catch (e) {
+      out.style.display = 'block'; out.textContent = '清除失败：' + e.message;
+    }
+  });
   $('software-scan').addEventListener('click', async () => {
     const btn = $('software-scan');
     const out = $('software-result');
@@ -1037,13 +1213,21 @@ async function runEnvCheck() {
   toast(r && r.ok ? '环境自检通过' : '环境有缺失，请看自检结果');
 }
 
+let envInstalling = false;
+
 async function installEnvDeps() {
-  if (!confirm('将联网安装 playwright 和 Chromium 内核，可能需要几分钟。确定继续吗？')) return;
+  if (!confirm('将联网安装依赖。本机没有 Python 时会自动下载便携版到应用私有目录（不会写入系统 PATH、不需要管理员权限），然后安装 playwright 和 Chromium，可能需要几分钟。确定继续吗？')) return;
   const box = $('env-result');
   box.style.display = 'block';
   box.textContent = '正在安装依赖，请稍候...';
   toast('正在安装依赖...');
-  const r = await window.box.installEnvDeps();
+  envInstalling = true;
+  let r;
+  try {
+    r = await window.box.installEnvDeps();
+  } finally {
+    envInstalling = false;
+  }
   const lines = [];
   if (r && r.steps) {
     r.steps.forEach((s) => lines.push(`${s.label}：${s.ok ? '成功' : '失败'}${s.output ? '\n' + s.output : ''}`));
@@ -1121,7 +1305,19 @@ async function init() {
     if (name === 'clipboard') renderClipHistory();
     if (name === 'tools') refreshTools();
     if (name === 'shortcuts') renderShortcuts();
+    if (name === 'settings') refreshDataFolderPath();
   };
+  // 设置页二级分类：点标签切换子页
+  const goSettingsSub = (sub) => {
+    document.querySelectorAll('#settings-subnav button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
+    document.querySelectorAll('.settings-subpage').forEach((p) => p.classList.toggle('active', p.dataset.subpage === sub));
+    if (sub === 'data') refreshDataFolderPath();
+  };
+  document.querySelectorAll('#settings-subnav button').forEach((b) => {
+    b.addEventListener('click', () => goSettingsSub(b.dataset.sub));
+  });
+  // 供消息中心/环境自检跳转到设置里的具体分类
+  window.settingsSub = goSettingsSub;
   // 百宝箱父级菜单：点击展开/收起子菜单（不切换页面，窗口高度不随之变化）
   const groupBtn = $('nav-group-tools');
   const groupChildren = $('nav-children-tools');
@@ -1150,9 +1346,18 @@ async function init() {
   window.box.onNavigate((tab) => goTab(tab));
   window.box.onEnvFocus(() => {
     goTab('settings');
+    goSettingsSub('tools');
     const card = $('env-result');
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     runEnvCheck();
+  });
+  window.box.onEnvInstallProgress((p) => {
+    if (!envInstalling) return;
+    const box = $('env-result');
+    if (!box) return;
+    const pct = Number(p && p.percent);
+    const head = Number.isFinite(pct) ? `[${pct}%] ` : '';
+    box.textContent = head + (p && p.phase ? p.phase : '正在安装…') + (p && p.detail ? '\n' + p.detail : '');
   });
   document.querySelectorAll('[data-go]').forEach((btn) => {
     btn.addEventListener('click', () => document.querySelector(`.nav[data-tab="${btn.dataset.go}"]`).click());
@@ -1216,6 +1421,43 @@ async function init() {
   $('fallback-repair').addEventListener('click', () => showFallbackStatus(true));
   $('refresh-logs').addEventListener('click', refreshLogs);
 
+  // 数据与备份
+  $('data-open-folder').addEventListener('click', async () => {
+    const r = await window.box.dataOpenFolder();
+    if (r && !r.ok) toast('打开失败：' + (r.reason || r.error || '未知错误'));
+  });
+  $('data-backup').addEventListener('click', async () => {
+    const btn = $('data-backup');
+    btn.disabled = true; btn.textContent = '正在备份…';
+    try {
+      const r = await window.box.dataBackup();
+      if (r && r.canceled) return;
+      if (r && r.ok) { setText('data-result', '备份完成：' + r.file + '\n包含 ' + r.count + ' 项数据，大小 ' + fmtBytes(r.size)); toast('备份已保存到文件'); }
+      else toast('备份失败：' + ((r && (r.error || r.reason)) || '未知错误'));
+    } finally { btn.disabled = false; btn.textContent = '备份到文件'; }
+  });
+  $('data-restore').addEventListener('click', async () => {
+    if (!confirm('从备份恢复会覆盖当前设备上的对应数据，恢复后需要重启客户端。\n\n确定继续吗？')) return;
+    const btn = $('data-restore');
+    btn.disabled = true; btn.textContent = '正在恢复…';
+    try {
+      const r = await window.box.dataRestore();
+      if (r && r.canceled) return;
+      if (r && r.ok) { setText('data-result', '恢复完成：' + r.count + ' 项数据已覆盖。\n当前数据已自动备份到：' + (r.safetyBackup || '—') + '\n请重启客户端后使用。'); toast('恢复完成，请重启客户端'); }
+      else toast('恢复失败：' + ((r && (r.error || r.reason)) || '未知错误'));
+    } finally { btn.disabled = false; btn.textContent = '选择备份文件'; }
+  });
+  $('data-diag').addEventListener('click', async () => {
+    const btn = $('data-diag');
+    btn.disabled = true; btn.textContent = '正在导出…';
+    try {
+      const r = await window.box.dataDiagnostic();
+      if (r && r.canceled) return;
+      if (r && r.ok) { setText('data-result', '排查包已导出：' + r.file + '\n大小 ' + fmtBytes(r.size) + '（设置已脱敏，分享前请再检查一遍）'); toast('排查包已导出'); }
+      else toast('导出失败：' + ((r && (r.error || r.reason)) || '未知错误'));
+    } finally { btn.disabled = false; btn.textContent = '导出'; }
+  });
+
   // 截图工具
   document.querySelectorAll('#capture-mode button').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1274,7 +1516,13 @@ async function init() {
   bindSoftwareEvents();
   bindNotificationEvents();
 
-  window.box.onTaskResult((r) => { setText('last-result', formatResult(r)); });
+  window.box.onTaskResult(async (r) => {
+    setText('last-result', formatResult(r));
+    try {
+      settings = await window.box.getSettings();
+      updateNextRunHint(settings);
+    } catch (e) { /* 刷新计划提示失败不影响结果展示 */ }
+  });
   window.box.onUpdateResult((r) => {
     if (!r || !r.ok) return;
     $('ov-update').textContent = r.hasUpdate ? `有新版本 ${r.latest}` : '已是最新版本';

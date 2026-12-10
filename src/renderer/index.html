@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>不停、的百宝箱</title>
+  <title>不停、百宝箱</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -14,9 +14,9 @@
     </button>
     <aside class="sidebar">
       <div class="brand">
-        <img class="logo" src="logo.png" alt="不停的百宝箱">
+        <img class="logo" src="logo.png" alt="不停、百宝箱">
         <div>
-          <h1>不停、的百宝箱</h1>
+          <h1>不停、百宝箱</h1>
           <p id="version">版本加载中...</p>
         </div>
       </div>
@@ -69,12 +69,12 @@
             <div class="card-head"><span class="badge blue">模块 01</span><h3>早睡说说</h3></div>
             <p class="desc">每天固定时间自动发送一条带配图的「早睡身体好」到 QQ 空间，延时随机。</p>
             <dl class="meta">
-              <div><dt>计划时间</dt><dd id="ov-time">--:--</dd></div>
+              <div><dt>今日执行</dt><dd id="ov-time">--:--</dd></div>
               <div><dt>发送文案</dt><dd id="ov-message">--</dd></div>
               <div><dt>运行状态</dt><dd id="ov-state">--</dd></div>
             </dl>
             <label class="row mini-row"><span>发送成功后关机</span><input type="checkbox" id="ov-shutdown"></label>
-            <p class="hint mini-hint">定时发送成功直接关机；手动发送成功会弹窗询问。留 60 秒可用 <code>shutdown /a</code> 取消。</p>
+            <p class="hint mini-hint">手动 / 定时发送成功后都会进入 60 秒倒计时，无人操作自动关机；期间点「不关机」取消。</p>
             <div class="card-actions">
               <button id="run-now" class="primary">立即发送一次</button>
               <button class="ghost" data-go="qzone">配置</button>
@@ -125,6 +125,7 @@
             <span>延时范围（分钟）</span>
             <span class="range"><input type="number" id="q-delay-min" min="0" max="59" value="1"> — <input type="number" id="q-delay-max" min="0" max="59" value="59"></span>
           </label>
+          <p class="hint" id="q-next-run">今日计划：--</p>
           <label class="row">
             <span>配一张必应每日美图</span>
             <input type="checkbox" id="q-image" checked>
@@ -133,10 +134,14 @@
             <span>发送成功后关机</span>
             <input type="checkbox" id="q-shutdown">
           </label>
-          <p class="hint">开启后，定时自动发送成功直接关机；手动发送成功会弹窗询问是否关机。都留 60 秒缓冲，期间在运行框输入 <code>shutdown /a</code> 可取消。发送失败不关机。</p>
+          <p class="hint">开启后，发送成功即进入 60 秒倒计时并弹出提示窗口，无人操作会自动关机；期间点「不关机」可取消。发送失败不关机。</p>
           <div class="divider"></div>
           <h3>发送器（原方案）</h3>
-          <p class="hint">默认调用随客户端分发的 qzone_poster.py。若页面要求手机 QQ 授权，先点「登录一次」完成授权（5 分钟内有效），登录态会保存下来。手动测试立即发布，定时触发随机延时。</p>
+          <div class="login-callout">
+            <b>新设备首次使用请先登录</b>
+            <span>发说说用的是客户端自带的独立浏览器，不继承你的 QQ 客户端 / Chrome 登录。点「登录一次」用手机 QQ 扫码授权，登录态会保存在本机，之后无需再登。</span>
+          </div>
+          <p class="hint">登录失败报「QQ 空间未登录」时，就是这一步没做。手动测试立即发布，定时触发随机延时。</p>
           <label class="row">
             <span>启动命令</span>
             <input type="text" id="q-command" placeholder="python">
@@ -154,8 +159,8 @@
             <input type="text" id="q-cwd" placeholder="可选">
           </label>
           <div class="card-actions">
-            <button id="save-qzone" class="primary">保存设置</button>
-            <button id="login-qzone" class="ghost">登录一次</button>
+            <button id="login-qzone" class="primary">登录一次（首次必做）</button>
+            <button id="save-qzone" class="ghost">保存设置</button>
             <button id="test-qzone" class="ghost">立即测试</button>
           </div>
         </article>
@@ -264,12 +269,20 @@
                 <button id="tool-import" class="ghost">导入备份</button>
               </div>
             </div>
+            <div class="tool-sort">
+              <span class="hint">排序</span>
+              <div class="theme-switch" id="tool-sort-field">
+                <button type="button" data-sort="added" class="active" title="按加入百宝囊的时间排序">加入时间</button>
+                <button type="button" data-sort="uses" title="按启动次数排序">使用次数</button>
+              </div>
+              <button type="button" id="tool-sort-dir" class="ghost tiny" title="点击切换正序 / 倒序">↓ 倒序</button>
+            </div>
             <button id="tool-scan" class="ghost">扫描新软件</button>
           </div>
           <div class="tool-table-wrap">
             <table class="tool-table">
               <thead><tr>
-                <th>工具</th><th>分类</th><th>用途</th><th>操作</th>
+                <th>工具</th><th>分类</th><th>用途</th><th>使用次数</th><th>操作</th>
               </tr></thead>
               <tbody id="tool-list"></tbody>
             </table>
@@ -294,7 +307,14 @@
       </section>
 
       <section id="tab-settings" class="tab">
-        <header class="page-head"><div><h2>设置</h2><p>其他偏好项。</p></div></header>
+        <header class="page-head"><div><h2>设置</h2><p>偏好、账号与本地数据。</p></div></header>
+        <nav class="settings-subnav" id="settings-subnav" aria-label="设置分类">
+          <button type="button" class="active" data-sub="general">常规偏好</button>
+          <button type="button" data-sub="account">账号与通知</button>
+          <button type="button" data-sub="tools">工具与检测</button>
+          <button type="button" data-sub="data">数据与备份</button>
+        </nav>
+        <div class="settings-subpage active" data-subpage="general">
         <article class="card wide">
           <div class="row">
             <span>外观主题</span>
@@ -314,6 +334,8 @@
           <label class="row"><span>启动时检查更新</span><input type="checkbox" id="s-update"></label>
           <label class="row"><span>关闭窗口时最小化到托盘</span><input type="checkbox" id="s-tray"></label>
           <label class="row"><span>发送后弹出通知</span><input type="checkbox" id="s-notify"></label>
+          <label class="row"><span>开机自动登录微信 / QQ</span><input type="checkbox" id="s-autologin"></label>
+          <p class="hint mini-hint">开启后，客户端启动时检测一次：微信停在登录界面会自动点一下「登录」，QQ 只检测是否已自动登录（未登录会在消息中心提醒）；两个都登好后自动模拟点「×」收进系统托盘，不在任务栏显示。</p>
           <div class="row"><span>备份默认目录</span>
             <div class="dir-pick">
               <input type="text" id="s-backup-dir" placeholder="留空则用上次目录 / 系统默认" title="百宝囊导入导出备份时默认打开这个目录">
@@ -329,6 +351,40 @@
           </div>
           <div class="card-actions"><button id="save-settings" class="primary">保存设置</button></div>
         </article>
+        </div><!-- /general -->
+        <div class="settings-subpage" data-subpage="account">
+        <article class="card wide">
+          <div class="row">
+            <span>微信 / QQ 自动登录</span>
+            <div class="env-actions"><button type="button" id="autologin-run" class="ghost">立即检测并登录</button></div>
+          </div>
+          <p class="hint">随时手动执行一次：检测微信/QQ 是否已登录，微信停在登录界面会点一下「登录」，登好的窗口模拟点「×」收进系统托盘。</p>
+          <pre id="autologin-result" class="result" style="display:none"></pre>
+        </article>
+        <article class="card wide">
+          <div class="row">
+            <span>QQ 机器人 · 推送发说说结果</span>
+            <div class="env-actions">
+              <button type="button" id="qqbot-clear" class="ghost">清除绑定</button>
+              <button type="button" id="qqbot-test" class="ghost">发送测试消息</button>
+            </div>
+          </div>
+          <p class="hint">在 QQ 开放平台（q.qq.com）创建机器人拿 AppID / AppSecret；把机器人加为好友，并在 QQ 设置里允许它发送主动消息。填好后点「获取我的 QQ」，在 QQ 里给机器人发一条任意消息完成握手，之后发说说成功/失败会推送到你的 QQ 单聊。AppSecret 只保存在本机，不会写入日志。</p>
+          <label class="row"><span>发说说结果推送到 QQ</span><input type="checkbox" id="s-qqbot-push"></label>
+          <div class="row"><span>AppID</span>
+            <input type="text" id="s-qqbot-appid" placeholder="机器人 AppID" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="row"><span>AppSecret</span>
+            <input type="password" id="s-qqbot-secret" placeholder="机器人 AppSecret（留空则不修改）" autocomplete="new-password" spellcheck="false">
+          </div>
+          <div class="row"><span>我的 QQ 绑定状态</span>
+            <span id="qqbot-status" class="hint">未绑定</span>
+            <div class="env-actions"><button type="button" id="qqbot-handshake" class="ghost">获取我的 QQ</button></div>
+          </div>
+          <pre id="qqbot-result" class="result" style="display:none"></pre>
+        </article>
+        </div><!-- /account -->
+        <div class="settings-subpage" data-subpage="tools">
         <article class="card wide">
           <div class="row">
             <span>百宝囊 · 新装软件检测</span>
@@ -359,6 +415,35 @@
           <p class="hint">Windows 计划任务作为双保险：客户端没在运行时，到点由它补发说说；客户端正常运行时自动跳过，不会重复发送。</p>
           <pre id="fallback-result" class="result" style="display:none"></pre>
         </article>
+        </div><!-- /tools -->
+        <div class="settings-subpage" data-subpage="data">
+          <article class="card wide">
+            <div class="row"><span>数据文件夹</span>
+              <div class="env-actions"><button type="button" id="data-open-folder" class="ghost">打开文件夹</button></div>
+            </div>
+            <p class="hint">设置、百宝囊、剪贴板、消息中心、QQ 空间登录态等本地数据都保存在这个文件夹里，可以在这里备份、恢复或导出排查包。</p>
+            <div class="data-path" id="data-folder-path" title="—">—</div>
+          </article>
+          <article class="card wide">
+            <div class="row"><span>备份数据</span>
+              <div class="env-actions"><button type="button" id="data-backup" class="primary">备份到文件</button></div>
+            </div>
+            <p class="hint">把设置、账号、剪贴板和各种记录打包成一个 zip 文件（不含浏览器缓存和日志）。请妥善保管：文件里包含 QQ 空间登录态和机器人密钥。</p>
+          </article>
+          <article class="card wide">
+            <div class="row"><span>从备份恢复</span>
+              <div class="env-actions"><button type="button" id="data-restore" class="ghost">选择备份文件</button></div>
+            </div>
+            <p class="hint">恢复前会自动备份当前数据，恢复完成后需要重启客户端生效。导入会覆盖目标设备上的对应数据，请确认后再继续。</p>
+          </article>
+          <article class="card wide">
+            <div class="row"><span>导出排查包</span>
+              <div class="env-actions"><button type="button" id="data-diag" class="ghost">导出</button></div>
+            </div>
+            <p class="hint">导出脱敏后的设置、最近运行和最近失败的日志、环境信息，用于排查问题。密钥、AppID、OpenID 和本机路径会自动打码，分享前仍请检查一遍。</p>
+          </article>
+          <pre id="data-result" class="result" style="display:none"></pre>
+        </div>
       </section>
 
       <section id="tab-logs" class="tab">

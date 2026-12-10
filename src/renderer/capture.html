@@ -15,6 +15,8 @@
        默认全屏选区时蒙层四块都是 0 尺寸、整屏透明，必须铺一层 alpha>0 的
        近全透明层接管鼠标（0.01 肉眼不可见），否则无法框选、光标也不是十字。
        注意它不能是 pointer-events:none，否则事件还是会穿透到 body 之外。 */
+    /* 启动瞬间冻结的屏幕静态帧：铺在最底层，框选期间画面不再变化 */
+    #bg { position: fixed; inset: 0; z-index: 1; pointer-events: none; background-position: 0 0; background-size: 100% 100%; background-repeat: no-repeat; }
     #hit { position: fixed; inset: 0; z-index: 2; background: rgba(0, 0, 0, .01); cursor: crosshair; }
     /* 高亮选区：四块蒙层围出选区，选区外轻微压暗、选区内露出实时桌面原色 */
     #mask { position: fixed; inset: 0; pointer-events: none; z-index: 3; }
@@ -65,6 +67,7 @@
   </style>
 </head>
 <body>
+  <div id="bg"></div>
   <div id="hit"></div>
   <div id="mask">
     <div class="m-top"></div><div class="m-bottom"></div>

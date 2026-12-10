@@ -13,26 +13,40 @@ function nextDate(time, now = new Date()) {
 }
 
 class Scheduler {
-  constructor(onFire, log = () => {}) {
+  // nextTarget 用于在触发后生成下一次的精确时间（可传 Date / 时间戳 / HH:mm）
+  constructor(onFire, log = () => {}, nextTarget = null) {
     this.onFire = onFire;
     this.log = log;
+    this.nextTarget = nextTarget;
     this.timer = null;
-    this.time = null;
+    this.target = null;
   }
 
-  start(time) {
+  start(targetOrTime) {
     this.stop();
-    if (!isValidTime(time)) {
-      this.log('时间格式无效，定时任务未启动:', time);
+    let target;
+    if (targetOrTime instanceof Date) target = new Date(targetOrTime.getTime());
+    else if (typeof targetOrTime === 'number') target = new Date(targetOrTime);
+    else if (isValidTime(targetOrTime)) target = nextDate(targetOrTime);
+    else {
+      this.log('时间格式无效，定时任务未启动:', targetOrTime);
       return false;
     }
-    this.time = time;
-    const target = nextDate(time);
-    const delay = target.getTime() - Date.now();
+    if (isNaN(target.getTime())) {
+      this.log('时间无效，定时任务未启动:', targetOrTime);
+      return false;
+    }
+    const now = new Date();
+    if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+    this.target = target;
+    const delay = target.getTime() - now.getTime();
     this.log(`下次发送时间: ${target.toLocaleString('zh-CN', { hour12: false })}`);
     this.timer = setTimeout(() => {
       this.timer = null;
-      Promise.resolve(this.onFire()).finally(() => this.start(this.time));
+      Promise.resolve(this.onFire()).finally(() => {
+        const next = typeof this.nextTarget === 'function' ? this.nextTarget() : this.target;
+        this.start(next);
+      });
     }, delay);
     return true;
   }

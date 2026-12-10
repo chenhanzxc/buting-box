@@ -75,7 +75,7 @@ function render() {
     return;
   }
   const n = normRect(rect);
-  // 透明窗口下，选区内直接露出实时桌面，不需要叠加清晰图片
+  // 选区内显示的是启动瞬间冻结的背景图（#bg），框选期间画面不再变化
   sel.style.display = 'block';
   sel.style.left = n.x + 'px'; sel.style.top = n.y + 'px';
   sel.style.width = n.width + 'px'; sel.style.height = n.height + 'px';
@@ -141,6 +141,9 @@ function selectFullScreen() {
 
 window.captureApi.onInit((data) => {
   cfg = data || {};
+  // 启动瞬间抓到的静态帧；没有则退回实时桌面（预抓屏异常兜底）
+  const bg = $('bg');
+  if (bg) bg.style.backgroundImage = cfg.bg ? `url(${cfg.bg})` : '';
   dragging = false;
   pointerMoved = false;
   activePointerId = null;

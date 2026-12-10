@@ -9,6 +9,7 @@ const { app } = require('electron');
 const config = require('./config');
 const logger = require('./logger');
 const qzone = require('./modules/qzone');
+const { decodeWinOutput } = require('./win-encoding');
 
 const TASK_NAME = 'QQZoneDailyPost';
 
@@ -28,16 +29,16 @@ function getWrapperPath() {
 
 function taskExists() {
   if (process.platform !== 'win32') return false;
-  const r = spawnSync('schtasks', ['/Query', '/TN', TASK_NAME], { encoding: 'utf8', windowsHide: true });
+  const r = spawnSync('schtasks', ['/Query', '/TN', TASK_NAME], { windowsHide: true });
   return r.status === 0;
 }
 
 // 读取当前计划任务状态（供设置页展示）
 function status() {
   if (process.platform !== 'win32') return { supported: false, exists: false, enabled: false };
-  const r = spawnSync('schtasks', ['/Query', '/TN', TASK_NAME, '/FO', 'LIST', '/V'], { encoding: 'utf8', windowsHide: true });
+  const r = spawnSync('schtasks', ['/Query', '/TN', TASK_NAME, '/FO', 'LIST', '/V'], { windowsHide: true });
   if (r.status !== 0) return { supported: true, exists: false, enabled: false };
-  const text = r.stdout || '';
+  const text = decodeWinOutput(r.stdout || '');
   const enabled = /状态:\s*已启用|Status:\s*Ready/i.test(text);
   const timeMatch = text.match(/开始时间:\s*(\d{2}:\d{2})|Start Time:\s*(\d{2}:\d{2})/i);
   return {
@@ -51,8 +52,8 @@ function status() {
 // 删除任务（保留给禁用场景以外使用，目前仅内部）
 function remove() {
   if (!taskExists()) return { ok: true, skipped: true };
-  const r = spawnSync('schtasks', ['/Delete', '/TN', TASK_NAME, '/F'], { encoding: 'utf8', windowsHide: true });
-  return { ok: r.status === 0, output: (r.stdout || r.stderr || '').trim() };
+  const r = spawnSync('schtasks', ['/Delete', '/TN', TASK_NAME, '/F'], { windowsHide: true });
+  return { ok: r.status === 0, output: decodeWinOutput(r.stdout || r.stderr || '').trim() };
 }
 
 // 注册或更新兜底任务。settings.enabled=false 时禁用任务但不删除，
@@ -82,18 +83,18 @@ function sync(settings) {
   const create = spawnSync('schtasks', [
     '/Create', '/F', '/TN', TASK_NAME,
     '/TR', tr, '/SC', 'DAILY', '/ST', time
-  ], { encoding: 'utf8', windowsHide: true });
+  ], { windowsHide: true });
 
   if (create.status !== 0) {
-    const msg = (create.stderr || create.stdout || '').trim();
+    const msg = decodeWinOutput(create.stderr || create.stdout || '').trim();
     logger.warn(`[兜底任务] 注册失败: ${msg}`);
     return { ok: false, reason: msg };
   }
 
   if (!settings.enabled) {
-    const dis = spawnSync('schtasks', ['/Change', '/TN', TASK_NAME, '/DISABLE'], { encoding: 'utf8', windowsHide: true });
+    const dis = spawnSync('schtasks', ['/Change', '/TN', TASK_NAME, '/DISABLE'], { windowsHide: true });
     if (dis.status !== 0) {
-      const msg = (dis.stderr || dis.stdout || '').trim();
+      const msg = decodeWinOutput(dis.stderr || dis.stdout || '').trim();
       logger.warn(`[兜底任务] 禁用失败: ${msg}`);
       return { ok: false, reason: msg };
     }
@@ -102,7 +103,7 @@ function sync(settings) {
   }
 
   // 确保启用（/Create 默认是启用的，但显式调用以覆盖旧的禁用状态）
-  spawnSync('schtasks', ['/Change', '/TN', TASK_NAME, '/ENABLE'], { encoding: 'utf8', windowsHide: true });
+  spawnSync('schtasks', ['/Change', '/TN', TASK_NAME, '/ENABLE'], { windowsHide: true });
   logger.info(`[兜底任务] 已就绪：每天 ${time}，解释器 ${python}`);
   return { ok: true, enabled: true, time, python, wrapper };
 }

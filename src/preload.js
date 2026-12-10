@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('box', {
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   checkEnv: () => ipcRenderer.invoke('env:check'),
   installEnvDeps: () => ipcRenderer.invoke('env:install'),
+  onEnvInstallProgress: (callback) => ipcRenderer.on('env:install-progress', (_e, progress) => callback(progress)),
   getFallbackStatus: () => ipcRenderer.invoke('fallback:status'),
   repairFallback: () => ipcRenderer.invoke('fallback:repair'),
   getLogs: () => ipcRenderer.invoke('logs:get'),
@@ -22,6 +23,13 @@ contextBridge.exposeInMainWorld('box', {
   openClipboardWindow: () => ipcRenderer.send('clipboard:open'),
   openPath: (target) => ipcRenderer.invoke('shell:open-path', target),
   openContainingFolder: (target) => ipcRenderer.invoke('shell:open-containing-folder', target),
+  revealInFolder: (target) => ipcRenderer.invoke('shell:reveal-in-folder', target),
+  // 数据与备份
+  dataFolder: () => ipcRenderer.invoke('data:folder'),
+  dataOpenFolder: () => ipcRenderer.invoke('data:open-folder'),
+  dataBackup: () => ipcRenderer.invoke('data:backup'),
+  dataRestore: () => ipcRenderer.invoke('data:restore'),
+  dataDiagnostic: () => ipcRenderer.invoke('data:diagnostic'),
   getTheme: () => ipcRenderer.invoke('theme:get'),
   onTheme: (callback) => ipcRenderer.on('theme:set', (_e, theme) => callback(theme)),
   notifyTheme: (theme) => ipcRenderer.send('theme:changed', theme),
@@ -62,6 +70,13 @@ contextBridge.exposeInMainWorld('box', {
   softwareAddTools: (list) => ipcRenderer.invoke('software:add-tools', list),
   softwareIgnore: (names) => ipcRenderer.invoke('software:ignore', names),
   softwareOpenFolder: (s) => ipcRenderer.invoke('software:open-folder', s),
+  autoLoginRun: () => ipcRenderer.invoke('auto-login:run'),
+  // QQ 机器人推送发说说结果
+  qqBotHandshake: (payload) => ipcRenderer.invoke('qqbot:handshake', payload),
+  qqBotHandshakeCancel: () => ipcRenderer.invoke('qqbot:handshake-cancel'),
+  qqBotTest: () => ipcRenderer.invoke('qqbot:test'),
+  qqBotClear: () => ipcRenderer.invoke('qqbot:clear'),
+  onQQBotProgress: (callback) => ipcRenderer.on('qqbot:progress', (_e, text) => callback(text)),
   onSoftwareAdd: (callback) => ipcRenderer.on('software:add', (_e, list) => callback(list)),
   onToolsChanged: (callback) => ipcRenderer.on('tools:changed', () => callback()),
   onUninstalled: (callback) => ipcRenderer.on('tools:uninstalled', (_e, payload) => callback(payload)),
@@ -74,5 +89,9 @@ contextBridge.exposeInMainWorld('box', {
   notifClear: () => ipcRenderer.invoke('notif:clear'),
   notifAction: (payload) => ipcRenderer.send('notif:action', payload),
   onNotifChanged: (callback) => ipcRenderer.on('notif:changed', (_e, unread) => callback(unread)),
-  onNotifRefresh: (callback) => ipcRenderer.on('notif:refresh', () => callback())
+  onNotifRefresh: (callback) => ipcRenderer.on('notif:refresh', () => callback()),
+  // 发完说说后的关机倒计时：无人操作自动关机，点「不关机」取消
+  onShutdownTick: (callback) => ipcRenderer.on('shutdown:tick', (_e, data) => callback(data)),
+  onShutdownCanceled: (callback) => ipcRenderer.on('shutdown:canceled', () => callback()),
+  cancelShutdown: () => ipcRenderer.send('shutdown:cancel')
 });

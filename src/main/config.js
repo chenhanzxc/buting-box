@@ -43,9 +43,16 @@ const config = {
       cwd: ''
     },
     autoCheckUpdate: true,
+    // 开机自动登录微信/QQ：启动时检测一次，微信未登录点一下登录，登录好后最小化
+    autoLoginApps: false,
     autoStart: false,
     minimizeToTray: true,
     notifyOnSend: true,
+    // QQ 机器人推送发说说结果到自己的单聊（需先握手拿 openid）
+    qqBotPush: false,
+    qqBotAppId: '',
+    qqBotAppSecret: '',
+    qqBotOpenid: '',
     // 新装软件检测：off=关闭 / prompt=提示后手动添加 / auto=自动添加到百宝囊
     softwareWatch: 'prompt',
     // 百宝囊导入/导出备份的默认目录（空=用上次目录或系统默认）

@@ -9,6 +9,7 @@ const { app, dialog, shell, nativeImage } = require('electron');
 const { spawn, spawnSync, execFileSync } = require('child_process');
 const logger = require('./logger');
 const store = require('./store');
+const { decodeWinOutput } = require('./win-encoding');
 
 // 添加工具时从系统盘根目录（此电脑）开始，避免默认落到 Downloads
 function systemRootDefault() {
@@ -125,9 +126,9 @@ function lnkTarget(p) {
   if (!/\.lnk$/i.test(p)) return '';
   try {
     const script = `$s = New-Object -ComObject WScript.Shell; $s.CreateShortcut('${p.replace(/'/g, "''")}').TargetPath`;
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8', timeout: 2000, windowsHide: true
-    }).trim();
+    const out = decodeWinOutput(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'buffer', timeout: 2000, windowsHide: true
+    })).trim();
     return out && fs.existsSync(out) ? out : '';
   } catch (e) {
     return '';
@@ -186,9 +187,9 @@ function runAsAdmin(p) {
   try {
     const r = spawnSync('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script
-    ], { windowsHide: true, timeout: 15000, encoding: 'utf8' });
+    ], { windowsHide: true, timeout: 15000, encoding: 'buffer' });
     if (r.status !== 0) {
-      const msg = (r.stderr || r.stdout || '').trim() || `退出码 ${r.status}`;
+      const msg = decodeWinOutput(r.stderr || r.stdout || '').trim() || `退出码 ${r.status}`;
       return { ok: false, reason: `提权启动失败：${msg}` };
     }
     return { ok: true, via: 'runas' };
@@ -260,7 +261,10 @@ function autoExportIfDue() {
     const last = Date.parse(settings.lastToolExportAt || '');
     const now = Date.now();
     if (Number.isFinite(last) && now - last < SEVEN_DAYS) return { ok: true, skipped: true };
-    const dir = path.dirname(process.execPath);
+    // 客户端装在「不停、百宝箱」子目录时，工具清单放在父目录（和用户文档同级），
+    // 避免安装器卸载子目录时碰到用户放在父目录里的文档。
+    const appDir = path.dirname(process.execPath);
+    const dir = path.basename(appDir) === '不停、百宝箱' ? path.dirname(appDir) : appDir;
     const file = path.join(dir, '工具清单.json');
     const exportedAt = new Date().toISOString();
     fs.writeFileSync(file, JSON.stringify({

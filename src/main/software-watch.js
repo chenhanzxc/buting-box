@@ -10,6 +10,7 @@ const { execFileSync } = require('child_process');
 const { app, nativeImage } = require('electron');
 const logger = require('./logger');
 const tools = require('./tools');
+const { decodeWinOutput } = require('./win-encoding');
 
 const UNINSTALL_KEYS = [
   'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
@@ -21,14 +22,25 @@ function snapshotFile() {
   return path.join(app.getPath('userData'), 'software-snapshot.json');
 }
 
+// 旧版本把 GBK 软件名当 UTF-8 读，快照里留下了含 U+FFFD 的乱码名。
+// 解码修正后正确中文名跟这些乱码对不上，会把已装软件全误报成"新装"。
+function isGarbled(s) {
+  return String(s || '').includes('\uFFFD');
+}
+
 function readSnapshot() {
   try {
     const raw = JSON.parse(fs.readFileSync(snapshotFile(), 'utf8'));
-    return {
-      names: Array.isArray(raw.names) ? raw.names : [],
-      ignored: Array.isArray(raw.ignored) ? raw.ignored : [],
-      initialized: !!raw.initialized
-    };
+    const names = Array.isArray(raw.names) ? raw.names : [];
+    const ignored = Array.isArray(raw.ignored) ? raw.ignored : [];
+    const cleanNames = names.filter((n) => !isGarbled(n));
+    const cleanIgnored = ignored.filter((n) => !isGarbled(n));
+    const snap = { names: cleanNames, ignored: cleanIgnored, initialized: !!raw.initialized };
+    // 发现乱码就立即写回，一次性把历史垃圾从快照里清掉
+    if (cleanNames.length !== names.length || cleanIgnored.length !== ignored.length) {
+      writeSnapshot(snap);
+    }
+    return snap;
   } catch (e) {
     return { names: [], ignored: [], initialized: false };
   }
@@ -56,9 +68,9 @@ function scanRegistry() {
   for (const hiveKey of UNINSTALL_KEYS) {
     let out = '';
     try {
-      out = execFileSync('reg', ['query', hiveKey, '/s'], {
-        encoding: 'utf8', timeout: 15000, windowsHide: true, maxBuffer: 16 * 1024 * 1024
-      });
+      out = decodeWinOutput(execFileSync('reg', ['query', hiveKey, '/s'], {
+        encoding: 'buffer', timeout: 15000, windowsHide: true, maxBuffer: 16 * 1024 * 1024
+      }));
     } catch (e) {
       // reg query 在某些键不存在时返回非零，属正常情况
       continue;
@@ -145,7 +157,7 @@ function detect() {
   }
 
   const snap = readSnapshot();
-  const key = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
+  const key = (s) => normalizeKey(s);
   // 已知软件 = 历史快照 ∪ 用户忽略列表。二者都只增不减，
   // 避免某一轮扫描漏掉（reg 超时/开始菜单变动）导致下轮被误判成"新装"反复提示。
   const known = new Set([...snap.names, ...snap.ignored].map(key));
@@ -165,14 +177,16 @@ function detect() {
 // 用户忽略某软件：写入忽略列表，之后永不提示（即使以后某轮从快照里消失）
 function ignore(names) {
   const snap = readSnapshot();
-  const key = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
+  const key = (s) => normalizeKey(s);
   const merged = [...new Set([...snap.ignored.map(key), ...(names || []).map(key)].filter(Boolean))];
   writeSnapshot({ initialized: true, names: snap.names, ignored: merged });
   return { ok: true, count: merged.length };
 }
 
 function normalizeKey(name) {
-  return String(name || '').toLowerCase().replace(/\s+/g, '');
+  const k = String(name || '').toLowerCase().replace(/\s+/g, '');
+  // 乱码名不参与对比，避免旧快照垃圾造成误报
+  return isGarbled(k) ? '' : k;
 }
 
 // 推断软件所在文件夹：优先 InstallLocation，其次 DisplayIcon/快捷方式目标的目录。

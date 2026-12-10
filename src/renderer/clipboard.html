@@ -115,6 +115,20 @@
     .list::-webkit-scrollbar { width: 6px; }
     .list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
     .list::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+    /* 回到顶部：列表右下角浮动圆钮，滚动超过一屏才出现 */
+    .back-to-top {
+      position: fixed; right: 16px; bottom: 50px; z-index: 8;
+      width: 36px; height: 36px; border-radius: 50%; padding: 0;
+      border: 1px solid var(--border); background: var(--card); color: var(--accent);
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: var(--shadow-hover);
+      opacity: 0; pointer-events: none; transform: translateY(8px);
+      transition: opacity .18s, transform .18s, background .15s;
+    }
+    .back-to-top.show { opacity: 1; pointer-events: auto; transform: none; }
+    .back-to-top:hover { background: var(--accent-soft); }
+    .back-to-top svg { display: block; }
     .card {
       position: relative; background: var(--card); border: 1px solid var(--border);
       border-left: 3px solid var(--accent); border-radius: 9px; margin-bottom: 9px;
@@ -226,6 +240,8 @@
   </nav>
 
   <main class="list" id="list"></main>
+
+  <button class="back-to-top" id="back-to-top" title="回到顶部" aria-label="回到顶部"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
 
   <footer class="footer">
     <span class="status-dot" id="status-dot"></span>
@@ -351,6 +367,7 @@
           (items.length ? '没有匹配的内容' : '剪贴板还是空的') + '</div>' +
           '<div class="s">' + (items.length ? '换个关键词或分类试试' : '复制文字、图片或文件，就会出现在这里') + '</div></div>';
       list.scrollTop = scrollTop;
+      if (updateBackToTop) updateBackToTop();
     }
 
     function renderStatus(enabled) {
@@ -428,9 +445,20 @@
       } else if (act === 'reveal') {
         const first = (it.files || [])[0];
         if (!first) return;
-        const r = await window.box.openPath(first.path);
-        if (r && !r.ok) toast('打开失败：' + r.reason);
+        const r = await window.box.revealInFolder(first.path);
+        if (r && !r.ok) toast('打开失败：' + (r.reason || '未知错误'));
       }
+    });
+
+    // 回到顶部：滚动超过一屏高度才显示，点击平滑滚回；render 重建列表后要重新判断显隐
+    function updateBackToTop() {
+      const btn = $('back-to-top');
+      if (!btn) return;
+      btn.classList.toggle('show', $('list').scrollTop > 240);
+    }
+    $('list').addEventListener('scroll', updateBackToTop, { passive: true });
+    $('back-to-top').addEventListener('click', () => {
+      $('list').scrollTo({ top: 0, behavior: 'smooth' });
     });
 
     $('auto-record').addEventListener('change', async (e) => {

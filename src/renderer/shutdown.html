@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>即将关机</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root {
+      --bg: #f4f5f8; --surface: #fff; --border: #e2e4ec;
+      --text: #242634; --muted: #6f7182; --accent: #6366f1; --on-accent: #fff;
+      --danger: #e04b4b;
+    }
+    :root[data-theme="dark"] {
+      --bg: #17181d; --surface: #23242c; --border: #353642;
+      --text: #edeef3; --muted: #9a9bab; --accent: #8b8ff5; --on-accent: #fff;
+      --danger: #f26a6a;
+    }
+    html, body { margin: 0; height: 100%; }
+    body {
+      font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
+      background: var(--bg); color: var(--text); user-select: none;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 26px 28px; text-align: center;
+    }
+    .icon { font-size: 34px; line-height: 1; margin-bottom: 10px; }
+    h1 { font-size: 18px; font-weight: 680; margin: 0 0 6px; }
+    .source { color: var(--muted); font-size: 12px; margin-bottom: 18px; }
+    .count {
+      font-size: 56px; font-weight: 700; line-height: 1; color: var(--danger);
+      font-variant-numeric: tabular-nums; margin-bottom: 6px;
+    }
+    .hint { color: var(--muted); font-size: 12px; line-height: 1.7; margin-bottom: 22px; }
+    .btn {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      border-radius: 8px; padding: 9px 26px; font-size: 13px; cursor: pointer;
+      min-width: 160px;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+    .canceled { color: var(--muted); font-size: 13px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="icon">⏻</div>
+  <h1>说说已发送，即将关机</h1>
+  <div class="source" id="source"></div>
+  <div class="count" id="count">60</div>
+  <div class="hint">若无人操作，倒计时结束后将自动关机<br>期间点下方「不关机」即可取消</div>
+  <button class="btn primary" id="cancel">不关机</button>
+  <div class="canceled" id="canceled">已取消关机</div>
+  <script src="shutdown.js"></script>
+</body>
+</html>

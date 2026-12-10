@@ -261,7 +261,7 @@ button.ghost:hover { background: var(--surface-3); }
 .theme-time-field input[type="text"] { width: 140px; }
 .theme-time-field .hint { margin: 0; }
 /* 控件统一落在第二列，右端对齐一致 */
-.row input[type="text"], .row input[type="time"], .row input[type="number"] {
+.row input[type="text"], .row input[type="time"], .row input[type="number"], .row input[type="password"] {
   width: 100%; max-width: 420px; padding: 9px 12px;
   border: 1px solid var(--border); border-radius: 9px; font-size: 13px;
   background: var(--surface-2); color: var(--text); outline: none;
@@ -285,6 +285,14 @@ button.ghost:hover { background: var(--surface-3); }
 #tab-qzone .divider { margin: 12px 0; }
 #tab-qzone .hint { margin: 6px 0 10px; }
 #tab-qzone .card-actions { padding-top: 14px; }
+.login-callout {
+  display: flex; flex-direction: column; gap: 4px;
+  background: var(--accent-soft, rgba(99,102,241,.1)); border: 1px solid var(--accent, #6366f1);
+  border-radius: 9px; padding: 11px 13px; margin: 10px 0;
+  font-size: 12.5px; line-height: 1.7;
+}
+.login-callout b { color: var(--accent, #6366f1); font-size: 13px; }
+.login-callout span { color: var(--muted); }
 .hint { color: var(--muted); font-size: 12.5px; line-height: 1.75; margin: 8px 0 14px; }
 .path-field { display: flex; gap: 8px; max-width: 520px; }
 .path-field input { flex: 1; min-width: 0; }
@@ -433,6 +441,10 @@ button.ghost:hover { background: var(--surface-3); }
 .tools-toolbar input[type="text"]:focus, .tools-toolbar select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99,102,241,.16); }
 .tools-toolbar-sub { justify-content: space-between; }
 .tools-toolbar-sub .hint { margin: 0; }
+.tool-sort { display: flex; align-items: center; gap: 8px; }
+.tool-sort .theme-switch { padding: 3px; }
+.tool-sort .theme-switch button { padding: 6px 12px; font-size: 12px; }
+.tt-uses { display: inline-block; min-width: 22px; text-align: center; color: var(--text); }
 .tools-summary { display: flex; align-items: center; gap: 14px; }
 .tools-io { display: flex; gap: 8px; }
 .tools-io button, .tool-actions button { padding: 7px 12px; font-size: 12px; }
@@ -448,10 +460,11 @@ button.ghost:hover { background: var(--surface-3); }
   background: var(--surface-2); border-bottom: 1px solid var(--border); white-space: nowrap;
 }
 /* 第一列表头缩进图标宽度+间距，与工具名称对齐而不是图标 */
-.tool-table th:nth-child(1) { width: 25%; padding-left: 48px; }
-.tool-table th:nth-child(2) { width: 11%; }
-.tool-table th:nth-child(3) { width: 30%; }
-.tool-table th:nth-child(4) { width: 34%; }
+.tool-table th:nth-child(1) { width: 23%; padding-left: 48px; }
+.tool-table th:nth-child(2) { width: 10%; }
+.tool-table th:nth-child(3) { width: 27%; }
+.tool-table th:nth-child(4) { width: 10%; }
+.tool-table th:nth-child(5) { width: 30%; }
 .tool-table td { padding: 9px 10px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; word-break: break-word; }
 .tool-table tr:last-child td { border-bottom: none; }
 .tool-table tbody tr:hover { background: var(--surface-2); }
@@ -601,6 +614,30 @@ button.ghost.icon-only svg { display: block; width: 15px; height: 15px; flex: 0 
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 10px; border: 2px solid var(--bg); }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted-2); }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- 设置页二级分类 ---------- */
+.settings-subnav {
+  display: inline-flex; gap: 4px; padding: 4px; margin: -6px 0 22px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px;
+}
+.settings-subnav button {
+  padding: 7px 16px; border: 0; border-radius: 8px; cursor: pointer;
+  font-size: 12.5px; background: transparent; color: var(--muted);
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.settings-subnav button:hover { color: var(--text); }
+.settings-subnav button.active {
+  background: var(--surface); color: var(--accent-text); font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0,0,0,.08);
+}
+.settings-subpage { display: none; }
+.settings-subpage.active { display: block; animation: fade .25s ease; }
+.data-path {
+  margin-top: 10px; padding: 9px 12px; border: 1px dashed var(--border);
+  border-radius: 9px; font-size: 11.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 760px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
 
 @media (max-width: 800px) {
   .grid { grid-template-columns: 1fr; }
