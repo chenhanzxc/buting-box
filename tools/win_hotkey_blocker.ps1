@@ -102,11 +102,10 @@ if ($hook -eq [IntPtr]::Zero) {
   exit 1
 }
 
-$form = New-Object System.Windows.Forms.Form
-$form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
-$form.ShowInTaskbar = $false
-$form.Opacity = 0
-
+# No hidden Form: WH_KEYBOARD_LL only needs a message pump on this thread,
+# not a window. A Form (even ShowInTaskbar=false + Opacity=0) still shows up
+# as a blank thumbnail on the taskbar because DWM ignores layered alpha.
+# Application.Run() without arguments pumps messages without creating any window.
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 80
 $timer.Add_Tick({
@@ -115,7 +114,7 @@ $timer.Add_Tick({
 $timer.Start()
 
 try {
-  [System.Windows.Forms.Application]::Run($form)
+  [System.Windows.Forms.Application]::Run()
 } finally {
   $timer.Stop()
   [ButingHotkeyNative]::UnhookWindowsHookEx($hook) | Out-Null
