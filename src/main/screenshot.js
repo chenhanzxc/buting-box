@@ -141,10 +141,13 @@ function timestampName() {
 }
 
 function hideOverlay() {
-  // 微信式：截图结束即销毁遮罩窗口，下次截图重建一个全新的。
-  // 透明窗口直接销毁，不做 setOpacity 切换（该组合在 Windows 上曾导致合成异常），
-  // 全屏无边框透明窗口 destroy 也不会触发系统关闭/缩放动画。
-  closeOverlay();
+  // 方案 B：常驻复用——截图结束只 hide，不 destroy。
+  // 窗口在启动时已在屏幕外预热 show 过一次，DWM 的窗口出现动画已经走完；
+  // 之后 hide→show 复用同一个 hwnd，不再触发「从小变大」的打开效果（对齐微信截图）。
+  // 旧画面不会残留：每轮 capture:init 会重置选区并重绘，show 后还有 capture:paint 强制提交一帧。
+  if (overlayWin && !overlayWin.isDestroyed() && overlayWin.isVisible()) {
+    try { overlayWin.hide(); } catch (e) { logger.warn('[截图] 隐藏遮罩失败', e.message); }
+  }
 }
 function closeOverlay() {
   if (overlayWin && !overlayWin.isDestroyed()) overlayWin.destroy();
@@ -156,7 +159,7 @@ function closeCountdown() {
   countdownWin = null;
 }
 function finish(result) {
-  // 截图结束即销毁遮罩，下次截图重建全新窗口（微信式，无旧画面残留）
+  // 截图结束只隐藏遮罩，窗口常驻复用（无打开动画、无旧画面残留）
   hideOverlay();
   closeCountdown();
   // 静态帧用完即释放，避免大图常驻内存
@@ -381,14 +384,23 @@ async function grabScreenElectron(display, logicalW, logicalH, scale) {
 }
 
 function ensureOverlay() {
-  if (overlayWin && !overlayWin.isDestroyed()) return overlayReady || Promise.resolve();
+  // 常驻复用：窗口存在且渲染进程健康就直接返回，不再每轮重建（消除窗口打开动画）
+  if (overlayWin && !overlayWin.isDestroyed() && overlayWin.webContents && !overlayWin.webContents.isCrashed()) {
+    return overlayReady || Promise.resolve();
+  }
+  // 渲染进程崩溃但窗口还在：先销毁这个坏遮罩再重建，避免留下一具空壳
+  if (overlayWin && !overlayWin.isDestroyed()) {
+    try { overlayWin.destroy(); } catch (_) { /* 已销毁则忽略 */ }
+  }
+  overlayWin = null;
+  overlayReady = null;
   const display = screen.getPrimaryDisplay();
-  overlayWin = new BrowserWindow({
+  const win = new BrowserWindow({
     x: display.bounds.x, y: display.bounds.y,
     width: display.bounds.width, height: display.bounds.height,
     // 微信式：全屏透明窗口，不铺静态截图，用户直接看到实时桌面；渲染层只画蒙层和选框。
-    // 注意：不对透明窗口做 setOpacity 动态切换（之前「透明+setOpacity」组合在 Windows 上合成异常），
-    // 每轮结束直接销毁、下轮新建，天然没有旧画面。
+    // 注意：不对透明窗口做 setOpacity 动态切换（之前「透明+setOpacity」组合在 Windows 上合成异常）。
+    // 方案 B：窗口常驻、每轮只 hide/show；旧画面靠 capture:init 重置 + capture:paint 重绘清掉。
     frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: true,
     resizable: false, movable: false, skipTaskbar: true,
     show: false,
@@ -397,21 +409,25 @@ function ensureOverlay() {
       contextIsolation: true, nodeIntegration: false
     }
   });
-  overlayWin.setBounds(display.bounds);
+  overlayWin = win;
+  logger.info('[截图] 遮罩窗口新建（常驻复用，正常情况启动时仅需一次）');
+  win.setBounds(display.bounds);
   // 微信式置顶：screen-saver 是 Windows 普通窗口可用的最高 alwaysOnTop 层级
-  overlayWin.setAlwaysOnTop(true, 'screen-saver');
-  overlayReady = new Promise((resolve) => {
+  win.setAlwaysOnTop(true, 'screen-saver');
+  const ready = new Promise((resolve) => {
     let settled = false;
     const done = () => { if (!settled) { settled = true; resolve(); } };
-    overlayWin.webContents.once('did-finish-load', done);
+    win.webContents.once('did-finish-load', done);
     // 窗口在 loadFile 完成前被取消销毁时也要放行，避免 showOverlay 永久挂起
-    overlayWin.once('closed', done);
+    win.once('closed', done);
     const guard = setTimeout(done, 3000);
     if (guard.unref) guard.unref();
   });
-  overlayWin.loadFile(path.join(__dirname, '..', 'renderer', 'capture.html'));
-  overlayWin.on('closed', () => { overlayWin = null; overlayReady = null; });
-  return overlayReady;
+  overlayReady = ready;
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'capture.html'));
+  // 只清自己这一轮的引用，避免旧窗口的 closed 事件误清新实例
+  win.on('closed', () => { if (overlayWin === win) { overlayWin = null; overlayReady = null; } });
+  return ready;
 }
 
 function prewarm() {
@@ -419,7 +435,26 @@ function prewarm() {
   disarmHotkeyBlocker();
   // 提前拉起热键拦截助手，避免首次截图时 Add-Type 编译造成延迟
   ensureHotkeyBlocker();
-  ensureOverlay().catch((e) => logger.warn('[截图] 预加载遮罩失败', e.message));
+  ensureOverlay().then(() => {
+    // 方案 B 关键：启动时把遮罩移到屏幕外 show 一次再 hide，让 Windows 的窗口
+    // 出现动画在用户看不见的地方走完；不碰渲染层状态，屏外 show 完全无感。
+    // 之后每次截图复用同一个 hwnd 做 hide→show，就不再有「从小变大」的打开效果。
+    if (!overlayWin || overlayWin.isDestroyed() || overlayWin.isVisible()) return;
+    const bounds = screen.getPrimaryDisplay().bounds;
+    try {
+      overlayWin.setBounds({ x: -32000, y: -32000, width: bounds.width, height: bounds.height });
+      overlayWin.showInactive();
+      setTimeout(() => {
+        if (!overlayWin || overlayWin.isDestroyed()) return;
+        // 预热期间若用户已触发截图，交给截图流程接管，绝不隐藏它；但位置必须移回
+        if (!busy && overlayWin.isVisible()) overlayWin.hide();
+        overlayWin.setBounds(bounds);
+      }, 400);
+    } catch (e) {
+      logger.warn('[截图] 遮罩预热显示失败', e.message);
+      if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setBounds(bounds);
+    }
+  }).catch((e) => logger.warn('[截图] 预加载遮罩失败', e.message));
   // 后台预热 GDI 抓屏助手，让首次截图也不用等 python 启动
   startGrabber().catch(() => {});
 }
