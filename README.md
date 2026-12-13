@@ -9,7 +9,7 @@
 <p>个人桌面工具箱（Windows x64，Electron）。托盘常驻、本地运行，所有用户数据只保存在本机。</p>
 
 <p>
-  <a href="https://github.com/chenhanzxc/buting-box/releases/latest"><img src="https://img.shields.io/badge/version-0.2.2-4f46e5?style=flat-square" alt="version 0.2.2"></a>
+  <a href="https://github.com/chenhanzxc/buting-box/releases/latest"><img src="https://img.shields.io/badge/version-0.2.3-4f46e5?style=flat-square" alt="version 0.2.3"></a>
   <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&amp;logo=windows" alt="Windows 10/11 x64"></a>
   <a href="#数据与隐私"><img src="https://img.shields.io/badge/local--first-yes-2e7d32?style=flat-square" alt="local first"></a>
   <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Pages-online-4f46e5?style=flat-square" alt="GitHub Pages online"></a>
@@ -83,7 +83,8 @@ python -m playwright install chromium
 - **数据与备份**生成的 ZIP 含设置、清单、剪贴板历史、通知、日志和 QQ 登录配置——属于敏感文件，请只存本机并自行保管，不要外发。导出的排查包已剔除登录态和密钥，仅含脱敏设置与日志。
 - QQ 机器人 AppSecret 只写在本机 `settings.json`，不回传界面、不写日志。
 - 客户端只向 GitHub Releases 检查版本，不上传本地数据。自动化操作 QQ 有账号风控风险，建议低频发送。
-- 客户端以管理员权限运行（为把剪贴板内容粘贴到高权限窗口），默认 UAC 的电脑上手动双击会弹一次授权提示，开机自启不弹；安装包未签名，首次运行 Windows 可能提示“未知发布者”。登录凭据只保存在本机，不要放进安装包或仓库。
+- 客户端以普通权限运行，开机自启无 UAC 授权弹窗；安装包未签名，首次运行 Windows 可能提示“未知发布者”。登录凭据只保存在本机，不要放进安装包或仓库。
+- 受 Windows UIPI 限制，普通权限的客户端无法把剪贴板内容模拟粘贴到以管理员权限运行的窗口（如高权限的 WorkBuddy）。粘贴到普通权限窗口不受影响。
 
 <details>
 <summary>Windows 兜底任务</summary>
