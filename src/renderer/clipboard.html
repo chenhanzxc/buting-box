@@ -263,6 +263,9 @@
     let refreshTimer = null;
     let paused = false;
     let lastSignature = '';
+    // 缩略图按需加载：缓存已取过的 base64，避免列表传输/重复 IPC
+    const thumbCache = new Map();
+    let thumbObserver = null;
 
     function escapeHtml(s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -329,8 +332,12 @@
       let body = '';
       let foot = '';
       if (it.type === 'image') {
+        const cached = thumbCache.get(it.id);
+        const hasThumb = it.thumb || it.hasThumb;
         body = '<div class="thumb-wrap">' +
-          (it.thumb ? '<img src="' + escapeHtml(it.thumb) + '" alt="图片预览">' : '<span>图片数据不可用</span>') +
+          (cached ? '<img src="' + escapeHtml(cached) + '" alt="图片预览">'
+            : hasThumb ? '<img data-thumb-id="' + escapeHtml(it.id) + '" class="thumb-pending" alt="图片预览">'
+            : '<span>图片数据不可用</span>') +
           '</div>' +
           (it.width ? '<div class="meta-line">' + it.width + ' × ' + it.height + '</div>' : '') +
           (it.text ? '<div class="body"><div class="preview">' + escapeHtml(it.text) + '</div></div>' : '');
@@ -368,6 +375,50 @@
           '<div class="s">' + (items.length ? '换个关键词或分类试试' : '复制文字、图片或文件，就会出现在这里') + '</div></div>';
       list.scrollTop = scrollTop;
       if (updateBackToTop) updateBackToTop();
+      hydrateThumbs();
+    }
+
+    // 只加载进入（或接近）视口的图片缩略图，避免一次性把上百张 base64 塞进 DOM
+    async function loadThumb(imgEl) {
+      const id = imgEl.dataset.thumbId;
+      if (!id || imgEl.dataset.thumbState) return;
+      imgEl.dataset.thumbState = 'loading';
+      if (thumbCache.has(id)) {
+        imgEl.src = thumbCache.get(id);
+        imgEl.classList.remove('thumb-pending');
+        return;
+      }
+      try {
+        const src = await window.box.clipboardThumb(id);
+        if (src) {
+          thumbCache.set(id, src);
+          imgEl.src = src;
+          imgEl.classList.remove('thumb-pending');
+        } else {
+          imgEl.dataset.thumbState = 'failed';
+        }
+      } catch (e) {
+        imgEl.dataset.thumbState = 'failed';
+      }
+    }
+
+    function hydrateThumbs() {
+      const pending = $('list').querySelectorAll('img.thumb-pending');
+      if (!pending.length) return;
+      if (!('IntersectionObserver' in window)) {
+        pending.forEach(loadThumb);
+        return;
+      }
+      if (!thumbObserver) {
+        thumbObserver = new IntersectionObserver((entries) => {
+          for (const en of entries) {
+            if (!en.isIntersecting) continue;
+            thumbObserver.unobserve(en.target);
+            loadThumb(en.target);
+          }
+        }, { root: $('list'), rootMargin: '300px' });
+      }
+      pending.forEach((el) => thumbObserver.observe(el));
     }
 
     function renderStatus(enabled) {
@@ -496,6 +547,10 @@
       }
     }
     window.box.onClipboardPause(setPaused);
+    // 主进程抓到新条目立即推送，无需等轮询；pause 状态下不拉取，隐藏时不空转
+    window.box.onClipboardChanged(() => {
+      if (!document.hidden && !paused) load();
+    });
     document.addEventListener('visibilitychange', () => setPaused(document.hidden));
 
     window.box.onTheme((theme) => document.body.classList.toggle('dark', theme === 'dark'));

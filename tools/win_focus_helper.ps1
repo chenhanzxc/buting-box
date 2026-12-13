@@ -15,8 +15,14 @@ while (($line = $reader.ReadLine()) -ne $null) {
     [Console]::Out.WriteLine([ButingWinInput]::GetForegroundWindow().ToInt64())
   } elseif ($line.StartsWith('paste ')) {
     $h = [int64]$line.Substring(6)
-    if ($h -ne 0) {
-      # 先按一下 Alt，绕过 Windows 的前台窗口激活限制
+    $fg = [ButingWinInput]::GetForegroundWindow().ToInt64()
+    # The clipboard panel is shown with showInactive(), so once it hides, focus
+    # naturally returns to the original input box. If the target is ALREADY the
+    # foreground window, do NOT call SetForegroundWindow or tap Alt: both reset
+    # the intra-window focus of Chromium web input boxes (caret falls back to
+    # body), which makes the following Ctrl+V land nowhere. Only force-activate
+    # when the target is genuinely not in the foreground.
+    if ($h -ne 0 -and $fg -ne $h) {
       [ButingWinInput]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
       [ButingWinInput]::SetForegroundWindow([IntPtr]$h) | Out-Null
       [ButingWinInput]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)

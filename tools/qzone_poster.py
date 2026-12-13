@@ -32,6 +32,7 @@ QQ空间每日定时发说说（浏览器自动化方案）
 """
 
 import argparse
+import functools
 import json
 import logging
 import os
@@ -40,6 +41,10 @@ import re
 import tempfile
 import time
 import urllib.request
+try:
+    import msvcrt  # Windows 文件锁，仅用于单实例互斥
+except ImportError:
+    msvcrt = None
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -57,6 +62,58 @@ IMAGE_HISTORY_FILE = Path(
 )
 IMAGE_HISTORY_LIMIT = 30  # 保留最近 30 张用过的图片标识，避免历史无限增长
 IMAGE_UPLOAD_SELECTOR = "#qz_app_imageReader_1, input[type=file]"
+# 单实例锁文件：与 profile 同侧的日志目录下，防止两个发布进程抢同一浏览器配置目录。
+# 用 Windows 文件独占锁，进程退出（含被强杀）时由系统自动释放，不会留陈旧锁。
+LOCK_FILE = LOG_FILE.parent / "qzone_poster.lock"
+
+
+def _acquire_instance_lock():
+    """拿到独占锁返回文件句柄，拿不到返回 None。非 Windows 直接放行。"""
+    if msvcrt is None:
+        return "no-lock-on-this-platform"
+    try:
+        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fh = LOCK_FILE.open("a+")
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        return fh
+    except OSError as exc:
+        log.warning("已有发布实例在运行，本次跳过（锁文件 %s）：%s", LOCK_FILE, exc)
+        print("已有发说说实例正在运行，本次跳过，避免重复发布")
+        return None
+
+
+def _release_instance_lock(fh):
+    if not fh or fh == "no-lock-on-this-platform":
+        return
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
+def single_instance(func):
+    """包住会启动浏览器的入口；重复实例直接跳过，不写入 marker。"""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        fh = _acquire_instance_lock()
+        if fh is None:
+            return False
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _release_instance_lock(fh)
+    return wrapper
+
 
 logging.basicConfig(
     filename=LOG_FILE,
@@ -330,6 +387,7 @@ def attach_image(page, image_path: Path) -> bool:
         return False
 
 
+@single_instance
 def check() -> None:
     passed = False
     log.info("======== 登录检测开始 ========")
@@ -369,6 +427,7 @@ def check() -> None:
         raise SystemExit(1)
 
 
+@single_instance
 def dry_run(with_image: bool = False) -> None:
     passed = False
     log.info("======== 发布演练开始（不点击发表，配图=%s）========", with_image)
@@ -425,6 +484,7 @@ def dry_run(with_image: bool = False) -> None:
         raise SystemExit(1)
 
 
+@single_instance
 def post(with_image: bool = True) -> None:
     ok = False
     log.info("======== 开始发布（配图=%s）========", with_image)
@@ -524,6 +584,7 @@ def post_random_delay(min_minutes: int = 1, max_minutes: int = 59, with_image: b
     post(with_image=with_image)
 
 
+@single_instance
 def login_once() -> None:
     """打开浏览器引导完成一次登录，登录态保存在配置目录，供后续发布复用。"""
     log.info("======== 登录引导开始 ========")

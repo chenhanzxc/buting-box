@@ -33,9 +33,13 @@ function write(level, ...parts) {
   try {
     fs.appendFileSync(getLogFile(), line + '\n', 'utf8');
   } catch (e) {
-    console.error('写日志失败', e);
+    if (!app.isPackaged) console.error('写日志失败', e);
   }
-  if (level === 'INFO' || level === 'ERROR') console.log(line);
+  // 打包版不往 stdout 写：开机从 PowerShell 控制台拉起时会继承那个控制台句柄，
+  // 用户鼠标点窗口触发 QuickEdit「选择」模式会阻塞主进程写日志，导致界面卡死、快捷键失效；
+  // 关掉那个控制台还会给挂在上面的进程发 CTRL_CLOSE_EVENT 连带退出。
+  // 日志始终落 app.log 文件，开发态（未打包）仍打印到控制台方便调试。
+  if (!app.isPackaged && (level === 'INFO' || level === 'ERROR')) console.log(line);
 }
 
 function info(...parts) {

@@ -25,8 +25,8 @@ const DATA_FILES = [
   'software-snapshot.json',
   'env-guide.json'
 ];
-// 登录态目录（整个目录递归打包）
-const DATA_DIRS = ['qzone-profile'];
+// 登录态 / 剪贴板图片目录（整个目录递归打包；恢复时按相对路径写回）
+const DATA_DIRS = ['qzone-profile', 'clipboard-images'];
 // logs 里需要一起带上的用户数据（发说说当天标记 + 配图去重记录；日志本体不进普通备份）
 const LOG_USER_DATA = /^(sent-.*\.marker|qzone_image_history\.json)$/;
 
@@ -34,14 +34,19 @@ function userDataDir() {
   return app.getPath('userData');
 }
 
-function backupDefaultPath(prefix) {
+// 当前生效的备份目录（设置值 → 上次目录 → 系统文档目录），供设置页输入框占位提示使用。
+// 只返回目录本身，不拼接文件名；渲染层只读展示，不写回 value，保留「留空回退」逻辑。
+function effectiveBackupDir() {
   try {
     const s = store.load();
-    const dir = String(s.backupDir || '').trim() || String(s.lastBackupDir || '').trim() || app.getPath('documents');
-    return path.join(dir, prefix);
+    return String(s.backupDir || '').trim() || String(s.lastBackupDir || '').trim() || app.getPath('documents');
   } catch (e) {
-    return path.join(app.getPath('documents'), prefix);
+    return app.getPath('documents');
   }
+}
+
+function backupDefaultPath(prefix) {
+  return path.join(effectiveBackupDir(), prefix);
 }
 
 function rememberBackupDir(file) {
@@ -386,6 +391,31 @@ function sanitizeSettings() {
   }
 }
 
+// 剪贴板历史脱敏：只保留排查所需的结构性元数据（类型/时间/尺寸/去重 hash/图片文件名），
+// 正文（复制过的文字、文件路径、图片 base64）一律不外带，避免密码/验证码/token 明文泄露。
+// 用白名单而非黑名单，将来新增条目字段也不会漏脱敏。
+function sanitizeClipboard() {
+  try {
+    const raw = fs.readFileSync(path.join(userDataDir(), 'clipboard-data.json'), 'utf8');
+    const obj = JSON.parse(raw);
+    const MASK = '（已脱敏）';
+    const KEEP = new Set(['type', 'at', 'width', 'height', 'hash', 'imageFile']);
+    const items = Array.isArray(obj.items) ? obj.items.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const out = {};
+      for (const k of Object.keys(it)) {
+        if (KEEP.has(k)) out[k] = it[k];
+        else if (typeof it[k] === 'string') out[k] = `${MASK}（${it[k].length} 字符）`;
+        else out[k] = MASK;
+      }
+      return out;
+    }) : [];
+    return JSON.stringify({ enabled: obj.enabled, itemCount: items.length, items }, null, 2);
+  } catch (e) {
+    return '{}';
+  }
+}
+
 function environmentInfo() {
   const lines = [
     '导出时间：' + new Date().toLocaleString('zh-CN'),
@@ -421,10 +451,16 @@ async function exportDiagnostic() {
     const diagSettings = Buffer.from(sanitizeSettings(), 'utf8');
     if (idx >= 0) entries[idx] = { name: 'settings.json', data: diagSettings };
     else entries.push({ name: 'settings.json', data: diagSettings });
-    // 排查包里不放登录态（cookies / 浏览器数据）
-    const safe = entries.filter((e) => !e.name.startsWith('qzone-profile/'));
+    // 用脱敏版 clipboard-data.json 替换原始文件：正文（复制过的文字、路径、图片 base64）
+    // 一律不外带，仅留类型/时间/尺寸/hash 等结构性字段用于排查
+    const cidx = entries.findIndex((e) => e.name === 'clipboard-data.json');
+    const diagClipboard = Buffer.from(sanitizeClipboard(), 'utf8');
+    if (cidx >= 0) entries[cidx] = { name: 'clipboard-data.json', data: diagClipboard };
+    else entries.push({ name: 'clipboard-data.json', data: diagClipboard });
+    // 排查包里不放登录态（cookies / 浏览器数据）和剪贴板图片原图（可能含用户截图）
+    const safe = entries.filter((e) => !e.name.startsWith('qzone-profile/') && !e.name.startsWith('clipboard-images/'));
     safe.push({ name: '环境信息.txt', data: Buffer.from(environmentInfo(), 'utf8') });
-    safe.push({ name: '注意.txt', data: Buffer.from('本包已对密钥、AppID、OpenID 和本机路径打码，但仍可能包含软件列表等隐私信息，分享前请自行检查。\n不含 QQ 空间登录态、浏览器缓存。', 'utf8') });
+    safe.push({ name: '注意.txt', data: Buffer.from('本包已对密钥、AppID、OpenID、本机路径打码，剪贴板历史仅保留条数/类型/时间/尺寸等统计信息，正文（文字、路径、图片）已全部脱敏。\n仍可能包含软件列表、工具清单等隐私信息，分享前请自行检查。\n不含 QQ 空间登录态、浏览器缓存、剪贴板图片原图。', 'utf8') });
     const zip = writeZip(safe);
     fs.writeFileSync(r.filePath, zip);
     logger.info('[排查包] 已导出 ' + safe.length + ' 项到 ' + r.filePath);
@@ -456,5 +492,6 @@ module.exports = {
   restoreBackup,
   exportDiagnostic,
   openDataFolder,
-  dataFolderPath
+  dataFolderPath,
+  effectiveBackupDir
 };

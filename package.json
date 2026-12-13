@@ -1,6 +1,6 @@
 {
   "name": "buting-box",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "不停、百宝箱 - 个人客户端工具箱",
   "main": "src/main/main.js",
   "author": "不停",
@@ -35,6 +35,7 @@
           "arch": ["x64"]
         }
       ],
+      "requestedExecutionLevel": "requireAdministrator",
       "artifactName": "ButingBox-${version}-setup.${ext}"
     },
     "nsis": {

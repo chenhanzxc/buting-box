@@ -231,7 +231,7 @@
             <label class="inline-check"><input type="checkbox" id="clip-enabled" checked> 自动记录剪贴板</label>
             <button id="clip-clear" class="ghost">清空历史</button>
           </div>
-          <p class="hint">这里是最新的文字预览。图片、文件、搜索筛选请到右侧面板查看；点面板里的记录会像 Win10 一样直接粘贴到当前输入框。面板可最小化到后台，最小化后不刷新列表。唤起快捷键请到「快捷键」页设置。最多保留最近 50 条，重复内容自动跳过。</p>
+          <p class="hint">这里是最新的文字预览。图片、文件、搜索筛选请到右侧面板查看；点面板里的记录会像 Win10 一样直接粘贴到当前输入框。面板可最小化到后台，最小化后不刷新列表。唤起快捷键请到「快捷键」页设置。最多保留最近 100 条，重复内容自动跳过。</p>
           <div id="clip-list" class="clip-list"><p class="empty">暂无历史记录。</p></div>
         </article>
       </section>
@@ -333,7 +333,8 @@
           <label class="row"><span>开机自动启动</span><input type="checkbox" id="s-autostart"></label>
           <label class="row"><span>启动时检查更新</span><input type="checkbox" id="s-update"></label>
           <label class="row"><span>关闭窗口时最小化到托盘</span><input type="checkbox" id="s-tray"></label>
-          <label class="row"><span>发送后弹出通知</span><input type="checkbox" id="s-notify"></label>
+          <label class="row"><span>发说说成功后弹出系统通知</span><input type="checkbox" id="s-notify"></label>
+          <p class="hint mini-hint">开启后，每次发说说（手动或定时）无论成功还是失败，都会在桌面右下角弹出一条系统通知；关闭后，发送失败仍会在消息中心提醒你。</p>
           <label class="row"><span>开机自动登录微信 / QQ</span><input type="checkbox" id="s-autologin"></label>
           <p class="hint mini-hint">开启后，客户端启动时检测一次：微信停在登录界面会自动点一下「登录」，QQ 只检测是否已自动登录（未登录会在消息中心提醒）；两个都登好后自动模拟点「×」收进系统托盘，不在任务栏显示。</p>
           <div class="row"><span>备份默认目录</span>

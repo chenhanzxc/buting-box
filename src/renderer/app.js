@@ -191,6 +191,12 @@ function fillForms(s) {
     $('qqbot-status').textContent = s.qqBotOpenid ? '已绑定（OpenID 已保存）' : '未绑定';
   }
   $('s-backup-dir').value = s.backupDir || '';
+  // 占位符显示当前实际生效的目录，留空时按该目录导出/导入，不写回 value，避免保存时固化默认值
+  const effBackupDir = String(s.effectiveBackupDir || '').trim();
+  if (effBackupDir) {
+    $('s-backup-dir').placeholder = `当前：${effBackupDir}`;
+    $('s-backup-dir').title = `留空则使用当前目录：${effBackupDir}`;
+  }
   themeMode = ['light', 'dark', 'auto'].includes(s.themeMode) ? s.themeMode : (s.theme === 'dark' ? 'dark' : 'light');
   themeTime = normalizeThemeTime(s.themeTime);
   $('s-theme-time').value = themeTime;

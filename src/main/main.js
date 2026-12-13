@@ -93,7 +93,11 @@ function nextRunTarget() {
 }
 
 function withRuntimeInfo(settings) {
-  return { ...settings, sentToday: fs.existsSync(getSentMarkerPath()) };
+  return {
+    ...settings,
+    sentToday: fs.existsSync(getSentMarkerPath()),
+    effectiveBackupDir: dataBackup.effectiveBackupDir()
+  };
 }
 
 // ---------- 主题：固定浅/深 或 按时间自动 ----------
@@ -402,6 +406,11 @@ function notifyClipboardPaused(paused) {
   if (clipWin && !clipWin.isDestroyed()) clipWin.webContents.send('clipboard:pause', !!paused);
 }
 
+// 主进程抓到新剪贴板条目后，立即通知面板刷新（面板轮询仅作兜底）
+function notifyClipboardChanged() {
+  if (clipWin && !clipWin.isDestroyed()) clipWin.webContents.send('clipboard:changed');
+}
+
 function hwndToString(handle) {
   if (!handle || !handle.length) return '';
   try {
@@ -570,6 +579,10 @@ async function pasteClipboardValue(id) {
   const r = await clipboardHistory.writeById(id);
   if (!r.ok) return r;
   if (clipWin && !clipWin.isDestroyed() && clipWin.isVisible()) clipWin.hide();
+  // hide() 后焦点回到原输入框是异步的，立刻读前台窗口可能还是面板。
+  // 留一帧时间让 Windows 完成焦点切换，否则助手会误判目标窗口、多此一举地
+  // SetForegroundWindow，反而把 Chromium 输入框里的光标焦点重置掉。
+  await new Promise((resolve) => setTimeout(resolve, 120));
   await pasteToHwnd(clipboardFocusHwnd);
   return { ok: true, type: r.type };
 }
@@ -640,7 +653,8 @@ async function runTask(manual) {
   {
     const title = result.ok ? '说说已发送' : '说说发送失败';
     const body = result.ok ? settings.message : (result.reason || '未知原因');
-    pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
+    // 消息中心只记失败：成功结果用户能从桌面通知/QQ 推送/面板「上次结果」看到，不再亮铃铛角标
+    if (!result.ok) pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
     if (settings.notifyOnSend) new Notification({ title, body }).show();
     // QQ 机器人推送：只转发发说说结果，失败不影响主流程
     if (settings.qqBotPush) {
@@ -674,9 +688,10 @@ function doShutdownNow(source) {
 function scheduleShutdownAfterSend(source = '定时说说发送成功') {
   const detail = `${source}，${SHUTDOWN_SECONDS} 秒后自动关机；点窗口「不关机」可取消`;
   logger.info('[关机] ' + detail);
-  pushNotice({ type: 'shutdown', title: '即将关机', body: detail });
+  // 先把倒计时窗口开出来：窗口打不开就没有「不关机」入口，此时绝不自动关机。
+  if (!openShutdownCountdown(source)) return;
+  // 关机倒计时由桌面通知 + 倒计时窗口实时提醒，不再写消息中心（小铃铛只留需要回溯的失败类）
   new Notification({ title: '即将关机', body: detail }).show();
-  openShutdownCountdown(source);
 }
 
 function openShutdownCountdown(source) {
@@ -700,10 +715,18 @@ function openShutdownCountdown(source) {
         shutdownWin.webContents.send('shutdown:tick', { left: SHUTDOWN_SECONDS, source });
       }
     });
+    // 点窗口右上角 × 与点「不关机」等价：都走取消流程，不再出现
+    // 「窗口关了但倒计时照跑、用户失去取消入口」的情况。
+    shutdownWin.on('close', () => {
+      if (shutdownTimer) cancelShutdown();
+    });
     shutdownWin.on('closed', () => { shutdownWin = null; });
   } catch (e) {
-    logger.warn('[关机] 倒计时窗口打开失败，仍会按倒计时关机', e.message);
+    // 窗口开不出来就没有「不关机」入口，此时绝不自动关机，只留一条异常提醒。
+    logger.warn('[关机] 倒计时窗口打开失败，本次不自动关机', e.message);
     shutdownWin = null;
+    new Notification({ title: '已取消自动关机', body: '倒计时窗口打开失败，为避免无法取消，本次不自动关机。' }).show();
+    return false;
   }
 
   if (shutdownTimer) clearInterval(shutdownTimer);
@@ -719,6 +742,7 @@ function openShutdownCountdown(source) {
       doShutdownNow(source);
     }
   }, 1000);
+  return true;
 }
 
 function cancelShutdown() {
@@ -729,7 +753,6 @@ function cancelShutdown() {
   }
   shutdownWin = null;
   logger.info('[关机] 已取消倒计时，不执行关机');
-  pushNotice({ type: 'shutdown', title: '已取消关机', body: '你选择了不关机，定时说说已发送成功。' });
 }
 
 // ---------- 应用内通知中心 ----------
@@ -1050,6 +1073,7 @@ function applySettings(settings) {
 
 app.whenReady().then(() => {
   screenshot.register();
+  clipboardHistory.setOnChanged(notifyClipboardChanged);
   clipboardHistory.start();
   setAppMenu();
   createWindow();
@@ -1080,8 +1104,10 @@ app.whenReady().then(() => {
   if (settings.autoCheckUpdate) setTimeout(() => checkUpdateAndNotify(true), 3000);
   // 自检会跑多个 Python 子进程，延后执行避免拖慢窗口显示
   setTimeout(() => startupEnvGuide(), 6000);
-  // 开机自动登录微信/QQ：延迟 8 秒，等微信/QQ 开机自启先起来再检测
-  if (settings.autoLoginApps) setTimeout(() => runAutoLoginOnce(), 8000);
+  // 自动登录微信/QQ：只在开机自启（带 --autostart）时检测一次。
+  // 手动双击打开百宝箱不再检测、不把微信/QQ 收进托盘，避免每次开软件都动它们的窗口。
+  // 想临时检测一次仍可用设置页的「手动运行一次」按钮（auto-login:run）。
+  if (settings.autoLoginApps && isAutoStartLaunch()) setTimeout(() => runAutoLoginOnce(), 8000);
   // 消息中心：仅当「上次关闭后产生了新通知且仍未读」时弹窗；陈年未读只在角标显示
   setTimeout(() => {
     try {

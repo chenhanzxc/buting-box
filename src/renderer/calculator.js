@@ -264,5 +264,14 @@
     else if (k === 's' || k === 'S') unary((n) => n < 0 ? NaN : Math.sqrt(n));
   });
 
+  // 跟随深浅主题：主窗口切换主题时会广播 theme:set，打开计算器时也会补推一次
+  function applyTheme(theme) {
+    document.body.classList.toggle('dark', theme === 'dark');
+  }
+  if (window.box && window.box.onTheme) window.box.onTheme(applyTheme);
+  if (window.box && window.box.getTheme) {
+    window.box.getTheme().then(applyTheme).catch(function () {});
+  }
+
   render();
 })();

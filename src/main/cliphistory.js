@@ -2,14 +2,17 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { app, ipcMain, nativeImage, ClipboardItem } = require('electron');
 const logger = require('./logger');
 const { decodeClipboardPaths, encodeGbk } = require('./win-encoding');
 
-const MAX_ITEMS = 50;
-const POLL_MS = 1000;
+const MAX_ITEMS = 100;
+const POLL_MS = 300;
 const MAX_TEXT = 20000;
-const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+// 原图存储上限：从 6MB 放宽到 50MB，覆盖绝大多数截图/照片/设计稿，粘贴时 100% 还原原图。
+// 超过 50MB 的极端图不存原始巨图，改用长边 2048 的高清 JPEG 兜底（见入库分支）。
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
 const FILE_NAME_TYPE = 'electron application/osclipboard;format="FileName"';
 
 let timer = null;
@@ -19,6 +22,13 @@ let data = { enabled: true, items: [] };
 // 由历史面板自己写回剪贴板时，跳过这一条，避免重复进历史
 let suppressKey = '';
 let suppressUntil = 0;
+// 新条目入库后通知剪贴板面板立即刷新（主进程 → 面板事件推送）
+let onChanged = null;
+function setOnChanged(fn) { onChanged = fn; }
+function notifyChanged() {
+  if (typeof onChanged !== 'function') return;
+  try { onChanged(); } catch (e) { /* ignore */ }
+}
 
 function dataFile() {
   return path.join(app.getPath('userData'), 'clipboard-data.json');
@@ -61,6 +71,7 @@ function load() {
       imageFile: it.imageFile || '',
       width: it.width || 0,
       height: it.height || 0,
+      hash: it.hash || '',
       files: Array.isArray(it.files) ? it.files : [],
       at: it.at || Date.now()
     })).filter((it) => {
@@ -95,9 +106,9 @@ function parseUriList(raw) {
   return out.slice(0, 50);
 }
 
-async function readItemContent(item) {
+async function readItemContent(item, skipImageHash) {
   const types = Array.isArray(item.types) ? item.types : [];
-  const result = { files: [], image: null, text: '' };
+  const result = { files: [], image: null, text: '', imageSkipped: false };
 
   // 文件：优先 text/uri-list（UTF-8 + URL 编码，中文路径可靠）；
   // FileName 格式在中文 Windows 上是 GBK 字节，按 UTF-8 读会乱码，仅作为兜底并走专用解码。
@@ -124,24 +135,42 @@ async function readItemContent(item) {
     try {
       const blob = await item.getType(imageType);
       const buf = Buffer.from(await blob.arrayBuffer());
-      const img = nativeImage.createFromBuffer(buf);
-      if (!img.isEmpty()) {
-        const size = img.getSize();
-        if (size.width > 1 && size.height > 1) {
-          const png = img.toPNG();
-          let imageFile = '';
-          if (png.length <= MAX_IMAGE_BYTES) {
+      // 去重提前到解码之前：先按原图字节算 hash，和最新一条相同就整张跳过，
+      // 不做 toPNG / 写盘 / 缩略图缩放（这几步才是图片轮询的主要开销）。
+      const hash = crypto.createHash('sha1').update(buf).digest('hex');
+      if (skipImageHash && hash === skipImageHash) {
+        result.imageSkipped = true;
+      } else {
+        const img = nativeImage.createFromBuffer(buf);
+        if (!img.isEmpty()) {
+          const size = img.getSize();
+          if (size.width > 1 && size.height > 1) {
+            const png = img.toPNG();
+            let imageFile = '';
             try {
               fs.mkdirSync(imageDir(), { recursive: true });
-              imageFile = Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.png';
-              fs.writeFileSync(path.join(imageDir(), imageFile), png);
+              const base = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+              if (png.length <= MAX_IMAGE_BYTES) {
+                // 常规图（≤50MB）：存 100% 原图，粘贴出去不失真
+                imageFile = base + '.png';
+                fs.writeFileSync(path.join(imageDir(), imageFile), png);
+              } else {
+                // 极端超大图（>50MB）：不存原始巨图（省磁盘），存长边 2048 的
+                // 高清 JPEG 作为可粘贴原图，远比只留 280px 缩略图清晰。
+                const r = Math.min(1, 2048 / Math.max(size.width, size.height));
+                const big = r < 1
+                  ? img.resize({ width: Math.max(1, Math.round(size.width * r)), height: Math.max(1, Math.round(size.height * r)), quality: 'good' })
+                  : img;
+                imageFile = base + '.jpg';
+                fs.writeFileSync(path.join(imageDir(), imageFile), big.toJPEG(88));
+              }
             } catch (e) { imageFile = ''; }
+            const ratio = Math.min(1, 280 / Math.max(size.width, size.height));
+            const thumbImg = ratio < 1
+              ? img.resize({ width: Math.max(1, Math.round(size.width * ratio)), height: Math.max(1, Math.round(size.height * ratio)), quality: 'good' })
+              : img;
+            result.image = { thumb: thumbImg.toDataURL(), imageFile, width: size.width, height: size.height, hash };
           }
-          const ratio = Math.min(1, 280 / Math.max(size.width, size.height));
-          const thumbImg = ratio < 1
-            ? img.resize({ width: Math.max(1, Math.round(size.width * ratio)), height: Math.max(1, Math.round(size.height * ratio)), quality: 'good' })
-            : img;
-          result.image = { thumb: thumbImg.toDataURL(), imageFile, width: size.width, height: size.height };
         }
       }
     } catch (e) { /* ignore */ }
@@ -174,6 +203,8 @@ function describeFiles(paths) {
 function itemKey(item) {
   if (item.type === 'text') return 't:' + item.text;
   if (item.type === 'image') {
+    if (item.hash) return 'i:' + item.hash;
+    // 旧数据没有 hash，回退到缩略图片段比对
     const b = item.thumb || '';
     return 'i:' + b.length + ':' + b.slice(0, 100) + ':' + b.slice(-60);
   }
@@ -235,9 +266,33 @@ async function writeClipboardItem(item) {
       }
       if (!img || img.isEmpty()) img = nativeImage.createFromDataURL(item.thumb || '');
       if (!img || img.isEmpty()) return { ok: false, reason: '图片数据丢失' };
-      await clip.write([new ClipboardItem({ 'image/png': new Blob([img.toPNG()], { type: 'image/png' }) })]);
-      suppressKey = '';
-      suppressUntil = Date.now() + 1800;
+      const png = img.toPNG();
+      await clip.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]);
+      // 精确抑制这一条，且 hash 必须用「读回的字节」算：
+      // Windows 剪贴板底层存 DIB，Electron read() 时是从 DIB 重新编码成 PNG，
+      // 字节和写进去的 png 不一样。若用写回 png 的 hash 做抑制，和 poll 读回算出的
+      // hash 对不上 → 抑制失效 → 粘贴的图片又被当成新复制记一条（重复）。
+      // 写回后主动读回一次，拿到和 poll 同一条编码路径的字节，hash 必然一致。
+      let readBackHash = '';
+      try {
+        const written = (await clip.read()) || [];
+        for (const ci of written) {
+          const itype = (ci.types || []).find((t) => /^image\//i.test(t));
+          if (!itype) continue;
+          const blob = await ci.getType(itype);
+          readBackHash = crypto.createHash('sha1').update(Buffer.from(await blob.arrayBuffer())).digest('hex');
+          break;
+        }
+      } catch (e) { /* 读回失败走下面的时间窗兜底 */ }
+      if (readBackHash) {
+        suppressKey = 'i:' + readBackHash;
+        suppressUntil = 0;
+      } else {
+        // 极端情况下读不到（剪贴板被别的程序抢先改写），退回短时间窗兜底，
+        // 远短于原来的 1800ms，粘贴后很快就能继续记录新内容。
+        suppressKey = '';
+        suppressUntil = Date.now() + 900;
+      }
       return { ok: true, type: 'image' };
     } catch (e) {
       return { ok: false, reason: e.message };
@@ -268,38 +323,50 @@ async function poll() {
 
     let files = [];
     let image = null;
+    let imageSkipped = false;
+    const lastItem = data.items[0];
+    const skipImageHash = (lastItem && lastItem.type === 'image' && lastItem.hash) ? lastItem.hash : '';
     try {
       const items = (await clip.read()) || [];
       for (const item of items) {
-        const c = await readItemContent(item);
+        const c = await readItemContent(item, skipImageHash);
         if (c.files.length && !files.length) files = c.files;
         if (c.image && !image) image = c.image;
+        if (c.imageSkipped) imageSkipped = true;
         if (!text && c.text) text = c.text;
       }
     } catch (e) {
       if (!data._errLogged) { data._errLogged = true; logger.warn('[剪贴板] read() 异常', e.message); }
     }
+    // 图片 hash 命中最新一条：整张跳过，不写盘不入库（开销降到一次 hash 计算）
+    if (imageSkipped) return;
 
     let item = null;
     if (files.length) {
       item = { type: 'files', files: describeFiles(files), text: '' };
     } else if (image && (!text || text.length <= 200)) {
-      item = { type: 'image', text, thumb: image.thumb, imageFile: image.imageFile, width: image.width, height: image.height };
+      item = { type: 'image', text, thumb: image.thumb, imageFile: image.imageFile, width: image.width, height: image.height, hash: image.hash };
     } else if (text && text.length <= MAX_TEXT) {
       item = { type: 'text', text };
     } else if (image) {
-      item = { type: 'image', text: '', thumb: image.thumb, imageFile: image.imageFile, width: image.width, height: image.height };
+      item = { type: 'image', text: '', thumb: image.thumb, imageFile: image.imageFile, width: image.width, height: image.height, hash: image.hash };
     }
     if (!item) return;
 
     item.id = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
     item.at = Date.now();
     item.key = itemKey(item);
-    if (suppressKey && item.key === suppressKey) {
+    if (suppressKey) {
+      if (item.key === suppressKey) {
+        // 写回的内容（文字/图片/文件）会在剪贴板停留数秒，轮询反复读到它。
+        // 抑制必须持续到用户复制了别的内容才解除：命中一次就清空的话，
+        // 300ms 后下一次轮询会把这条非最新记录重复入库（历史里多一条一模一样的）。
+        // 三种类型统一处理。
+        return;
+      }
+      // 读到的是别的内容，说明用户已复制新东西，抑制使命结束
       suppressKey = '';
-      return;
     }
-    if (suppressKey) suppressKey = '';
     const last = data.items[0];
     if (last && (last.key === item.key || itemKey(last) === item.key)) {
       removeOldImage(item);
@@ -317,6 +384,7 @@ async function poll() {
     } catch (e) { /* ignore */ }
 
     writeJson(dataFile(), data);
+    notifyChanged();
   } catch (e) {
     if (!data._errLogged) { data._errLogged = true; logger.warn('[剪贴板] 读取异常', e.message); }
   } finally {
@@ -328,7 +396,21 @@ function registerIpc() {
   if (registered) return;
   registered = true;
 
-  ipcMain.handle('clipboard:list', () => ({ enabled: data.enabled, items: data.items }));
+  // 列表只返回元数据，图片的缩略图 base64 不随列表传输（ thumb 体积大、条数多时会拖慢每次刷新）。
+  // 面板图片卡片进入视口时再按 id 单独取，且面板会缓存。
+  ipcMain.handle('clipboard:list', () => ({
+    enabled: data.enabled,
+    items: data.items.map((it) => {
+      if (it.type !== 'image') return it;
+      const { thumb, ...rest } = it;
+      return { ...rest, hasThumb: !!thumb };
+    })
+  }));
+
+  ipcMain.handle('clipboard:thumb', (_e, id) => {
+    const item = data.items.find((i) => i.id === id && i.type === 'image');
+    return item ? (item.thumb || '') : '';
+  });
 
   ipcMain.handle('clipboard:set-enabled', (_e, enabled) => {
     data.enabled = !!enabled;
@@ -384,4 +466,4 @@ function stop() {
   timer = null;
 }
 
-module.exports = { start, stop, writeById };
+module.exports = { start, stop, writeById, setOnChanged };

@@ -2,7 +2,17 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
-  const ICONS = { qzone: '✎', shutdown: '⏻', software: '◫', env: '⚙', update: '⟳', info: 'ℹ' };
+  const ICONS = {
+    qzone: '✎',        // 发说说失败
+    qqbot: '✆',        // QQ 机器人推送失败
+    software: '◫',     // 新装软件检测
+    tools: '▤',        // 工具清单自动导出
+    'auto-login': '⊞', // 微信/QQ 需登录
+    env: '⚙',          // 发说说环境未就绪
+    update: '⟳',       // 发现新版本
+    shutdown: '⏻',     // 关机（历史遗留）
+    info: 'ℹ'
+  };
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

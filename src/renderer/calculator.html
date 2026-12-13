@@ -4,46 +4,106 @@
   <meta charset="UTF-8">
   <title>计算器</title>
   <style>
+    /* 主题变量：默认浅色（还原 Win10 标准计算器观感） */
+    :root {
+      --bg: #f2f2f2;
+      --panel: #ffffff;
+      --text: #1a1a1a;
+      --muted: #808080;
+      --icon: #444444;
+      --border: #d6d6d6;
+      --btn-bg: #ffffff;
+      --btn-text: #1a1a1a;
+      --btn-hover: #f7f7f7;
+      --btn-active: #e0e0e0;
+      --fn-text: #333333;
+      --op-bg: #e6e6e6;
+      --op-text: #111111;
+      --op-hover: #dcdcdc;
+      --eq-bg: #0078d4;
+      --eq-text: #ffffff;
+      --eq-hover: #006cbe;
+      --eq-active: #005a9e;
+      --mem-text: #666666;
+      --mem-hover: #e6e6e6;
+      --mem-hover-text: #222222;
+      --line: #e0e0e0;
+      --close-bg: #e9e9ec;
+      --close-text: #666666;
+      --close-border: #dcdce0;
+      --hist-border: #d9d9d9;
+      --hist-hover-border: #b9d5ea;
+    }
+    body.dark {
+      --bg: #1c1d23;
+      --panel: #23242c;
+      --text: #edeef3;
+      --muted: #9a9bab;
+      --icon: #9a9bab;
+      --border: #3a3b47;
+      --btn-bg: #2b2c36;
+      --btn-text: #edeef3;
+      --btn-hover: #343541;
+      --btn-active: #3e3f4d;
+      --fn-text: #cfd0dc;
+      --op-bg: #3a3b47;
+      --op-text: #edeef3;
+      --op-hover: #454654;
+      --eq-bg: #6366f1;
+      --eq-text: #ffffff;
+      --eq-hover: #5659e0;
+      --eq-active: #484bc9;
+      --mem-text: #9a9bab;
+      --mem-hover: #343541;
+      --mem-hover-text: #edeef3;
+      --line: #353642;
+      --close-bg: #2b2c36;
+      --close-text: #9a9bab;
+      --close-border: #3a3b47;
+      --hist-border: #3a3b47;
+      --hist-hover-border: #6366f1;
+    }
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; overflow: hidden; }
     body {
       position: relative;
       font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
-      background: #f2f2f2; color: #1a1a1a; font-size: 14px;
+      background: var(--bg); color: var(--text); font-size: 14px;
       display: flex; flex-direction: column; user-select: none;
+      transition: background .2s, color .2s;
     }
     button { font-family: inherit; }
 
     /* 顶部工具条 */
     .topbar {
       height: 40px; flex: 0 0 40px; display: flex; align-items: center;
-      padding: 0 8px; gap: 8px; background: #f2f2f2;
+      padding: 0 8px; gap: 8px; background: var(--bg);
     }
     .icon-btn {
       width: 28px; height: 28px; border: 0; background: transparent;
-      color: #444; border-radius: 4px; cursor: pointer;
+      color: var(--icon); border-radius: 4px; cursor: pointer;
       display: flex; align-items: center; justify-content: center;
     }
-    .icon-btn:hover { background: #e6e6e6; }
+    .icon-btn:hover { background: var(--mem-hover); }
     .icon-btn svg { width: 16px; height: 16px; fill: currentColor; display: block; }
     .icon-btn.close-round {
       width: 26px; height: 26px; border-radius: 50%;
-      background: #e9e9ec; color: #666; border: 1px solid #dcdce0;
+      background: var(--close-bg); color: var(--close-text); border: 1px solid var(--close-border);
     }
     .icon-btn.close-round:hover { background: rgba(227, 93, 93, .12); color: #dc2626; border-color: #dc2626; }
     .icon-btn.close-round svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-    .mode-title { font-size: 14px; font-weight: 600; color: #1a1a1a; }
+    .mode-title { font-size: 14px; font-weight: 600; color: var(--text); }
     .topbar .spacer { flex: 1; }
 
     /* 显示区 */
     .display {
-      flex: 1 1 auto; min-height: 104px; background: #fff;
+      flex: 1 1 auto; min-height: 104px; background: var(--panel);
       display: flex; flex-direction: column; justify-content: flex-end;
       align-items: flex-end; padding: 10px 16px 12px; position: relative;
     }
     .expr {
       width: 100%; text-align: right; min-height: 18px;
-      color: #808080; font-size: 13px; white-space: nowrap;
+      color: var(--muted); font-size: 13px; white-space: nowrap;
       overflow: hidden; text-overflow: ellipsis;
     }
     .value {
@@ -53,7 +113,7 @@
     }
     .mem {
       position: absolute; left: 16px; top: 10px; font-size: 12px;
-      color: #666; visibility: hidden;
+      color: var(--mem-text); visibility: hidden;
     }
     .mem.on { visibility: visible; }
 
@@ -63,11 +123,11 @@
       padding: 6px 10px 2px;
     }
     .memory button {
-      border: 0; background: transparent; color: #666;
+      border: 0; background: transparent; color: var(--mem-text);
       height: 28px; font-size: 12px; border-radius: 3px; cursor: pointer;
     }
-    .memory button:hover { background: #e6e6e6; color: #222; }
-    .memory button:active { background: #dcdcdc; }
+    .memory button:hover { background: var(--mem-hover); color: var(--mem-hover-text); }
+    .memory button:active { background: var(--btn-active); }
 
     /* 按键区 */
     .keys {
@@ -75,54 +135,54 @@
       gap: 5px; padding: 4px 10px 8px;
     }
     .keys button {
-      height: 42px; border: 1px solid #d6d6d6; border-radius: 3px;
-      background: #fff; color: #1a1a1a; cursor: pointer;
+      height: 42px; border: 1px solid var(--border); border-radius: 3px;
+      background: var(--btn-bg); color: var(--btn-text); cursor: pointer;
       font-size: 18px; transition: background .1s;
     }
-    .keys button:hover { background: #f7f7f7; }
-    .keys button:active { background: #e0e0e0; }
-    .keys button.fn { background: #fff; color: #333; font-size: 15px; }
-    .keys button.op { background: #e6e6e6; color: #111; font-size: 19px; }
-    .keys button.op:hover { background: #dcdcdc; }
-    .keys button.eq { background: #0078d4; color: #fff; border-color: #0078d4; font-size: 21px; }
-    .keys button.eq:hover { background: #006cbe; }
-    .keys button.eq:active { background: #005a9e; }
+    .keys button:hover { background: var(--btn-hover); }
+    .keys button:active { background: var(--btn-active); }
+    .keys button.fn { background: var(--btn-bg); color: var(--fn-text); font-size: 15px; }
+    .keys button.op { background: var(--op-bg); color: var(--op-text); font-size: 19px; }
+    .keys button.op:hover { background: var(--op-hover); }
+    .keys button.eq { background: var(--eq-bg); color: var(--eq-text); border-color: var(--eq-bg); font-size: 21px; }
+    .keys button.eq:hover { background: var(--eq-hover); }
+    .keys button.eq:active { background: var(--eq-active); }
 
     /* 历史记录面板 */
     #history-panel {
-      position: absolute; inset: 0; z-index: 10; background: #f2f2f2;
+      position: absolute; inset: 0; z-index: 10; background: var(--bg);
       display: none; flex-direction: column;
     }
     #history-panel.open { display: flex; }
     .history-head {
       height: 40px; flex: 0 0 40px; display: flex; align-items: center;
-      padding: 0 8px 0 14px; border-bottom: 1px solid #e0e0e0;
+      padding: 0 8px 0 14px; border-bottom: 1px solid var(--line);
     }
     .history-head h3 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; }
     #history-list { flex: 1; overflow: auto; padding: 10px 12px; }
     .history-item {
-      background: #fff; border: 1px solid #d9d9d9; border-radius: 3px;
+      background: var(--panel); border: 1px solid var(--hist-border); border-radius: 3px;
       padding: 8px 10px; margin-bottom: 6px; cursor: pointer;
     }
-    .history-item:hover { background: #f7f7f7; border-color: #b9d5ea; }
+    .history-item:hover { background: var(--btn-hover); border-color: var(--hist-hover-border); }
     .history-expr {
-      color: #777; font-size: 12px; text-align: right;
+      color: var(--muted); font-size: 12px; text-align: right;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .history-result {
-      color: #1a1a1a; font-size: 18px; font-weight: 300;
+      color: var(--text); font-size: 18px; font-weight: 300;
       text-align: right; margin-top: 2px;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .history-empty { color: #888; text-align: center; font-size: 13px; margin-top: 70px; }
+    .history-empty { color: var(--muted); text-align: center; font-size: 13px; margin-top: 70px; }
     .history-foot {
-      flex: 0 0 auto; padding: 8px 12px; border-top: 1px solid #e0e0e0; text-align: right;
+      flex: 0 0 auto; padding: 8px 12px; border-top: 1px solid var(--line); text-align: right;
     }
     .history-foot button {
-      border: 1px solid #d6d6d6; background: #fff; color: #333;
+      border: 1px solid var(--border); background: var(--btn-bg); color: var(--text);
       border-radius: 3px; padding: 5px 12px; font-size: 12px; cursor: pointer;
     }
-    .history-foot button:hover { background: #e6e6e6; }
+    .history-foot button:hover { background: var(--mem-hover); }
   </style>
 </head>
 <body>

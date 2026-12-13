@@ -25,7 +25,7 @@ USER_DATA = APPDATA / "buting-box"
 LOG_DIR = USER_DATA / "logs"
 SETTINGS_FILE = USER_DATA / "settings.json"
 LOG_FILE = LOG_DIR / "qzone_fallback.log"
-APP_EXE = "不停的百宝箱.exe"
+APP_EXE = "不停、百宝箱.exe"
 
 
 def log(msg):
@@ -63,13 +63,13 @@ def client_running():
         r = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq %s" % APP_EXE, "/NH"],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
             timeout=20,
         )
-        # 无匹配时输出里没有 .exe；中文名在 GBK 终端可能乱码，但 .exe 是 ASCII
-        return ".exe" in (r.stdout or "")
+        # 中文进程名在 GBK 终端里可能乱码，但 .exe 是 ASCII；用字节判断，兼容任意编码
+        out = r.stdout or b""
+        if isinstance(out, str):
+            out = out.encode("utf-8", "ignore")
+        return b".exe" in out.lower()
     except Exception as exc:
         log("检测客户端进程失败：%s" % exc)
         return False
