@@ -1417,7 +1417,16 @@ async function init() {
   });
   $('test-qzone').addEventListener('click', async () => {
     await save(gatherQzone(), '说说设置');
-    await runNow();
+    const btn = $('test-qzone');
+    const oldText = btn.textContent;
+    btn.disabled = true; btn.textContent = '测试中…';
+    try {
+      const result = await window.box.testQzone();
+      setText('last-result', formatResult(result));
+      toast(result && result.ok ? '测试完成：流程正常（未发布）' : '测试未通过，请看结果');
+    } finally {
+      btn.disabled = false; btn.textContent = oldText;
+    }
   });
   $('check-update').addEventListener('click', checkUpdate);
   $('check-update-side').addEventListener('click', checkUpdate);

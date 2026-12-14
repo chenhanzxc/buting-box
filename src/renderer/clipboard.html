@@ -293,12 +293,12 @@
       return (n / 1073741824).toFixed(2) + ' GB';
     }
 
-    function toast(msg) {
+    function toast(msg, duration) {
       const el = $('toast');
       el.textContent = msg;
       el.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+      toastTimer = setTimeout(() => el.classList.remove('show'), duration || 1800);
     }
 
     function refreshCounts() {
@@ -455,7 +455,9 @@
 
     async function pasteItem(it) {
       const r = await window.box.clipboardPaste(it.id);
-      if (!(r && r.ok)) toast('粘贴失败：' + ((r && r.reason) || '未知原因'));
+      if (!(r && r.ok)) { toast('粘贴失败：' + ((r && r.reason) || '未知原因')); return; }
+      // 目标是管理员权限窗口，模拟按键会被系统拦；内容已写进剪贴板，提示用户手动粘贴。
+      if (r.elevated) toast('目标为管理员窗口，已复制，请切过去按 Ctrl+V', 3200);
     }
 
     $('tabs').addEventListener('click', (e) => {

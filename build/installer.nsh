@@ -5,6 +5,19 @@
 !endif
 !macro customInit
   !ifndef BUILD_UNINSTALLER
+    ; 升级安装前先按「进程名」关闭正在运行的客户端，避免占用旧程序目录导致 rename 失败。
+    ; 不能用 electron-builder 默认的按 $INSTDIR 路径匹配：customInit 会把 $INSTDIR 改成新目标，
+    ; 而旧客户端跑在旧目录（如 buting-box），路径对不上就检测不到、不会关闭。
+    ; 按 exe 名匹配与目录无关，能覆盖任意旧安装位置；只关当前用户的进程，不碰安装器自身。
+    DetailPrint "正在关闭正在运行的百宝箱客户端…"
+    ; 兼容两代 exe 名：新版「不停、百宝箱.exe」(带顿号) 和旧版「不停的百宝箱.exe」(带「的」)。
+    ; 关键：发说说/登录引导是 python.exe 子进程，cwd 就在旧程序目录（buting-box）。
+    ; Windows 下只要有进程的当前目录指向某目录，就无法 rename 它——这是升级 rename 失败的真正原因。
+    ; 因此把「命令行含 qzone_poster.py 的 python 进程」和「用 qzone-profile 的 Chromium 浏览器子进程」都关掉，彻底释放目录占用。
+    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -C "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq '不停、百宝箱.exe' -or $$_.Name -eq '不停的百宝箱.exe' -or ($$_.Name -like 'python*.exe' -and $$_.CommandLine -like '*qzone_poster.py*') -or ($$_.Name -like 'chrome*.exe' -and $$_.CommandLine -like '*qzone-profile*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+    Pop $0
+    Sleep 3000
+
     ; 安装目标始终是用户所选目录下的「不停、百宝箱」子目录。
     ; 只有当目录里已经有客户端 exe（升级安装）时才认为用户已经选好了子目录，
     ; 不靠目录名字符串判断——D:\不停、百宝箱 可能是父目录，也可能是子目录。
@@ -95,12 +108,24 @@
       Abort
 
     doRenameTry:
+      ; 目录偶发被占用（浏览器子进程、索引服务、杀软扫描）时给几次重试机会
+      StrCpy $0 0
+    doRenameLoop:
       ClearErrors
       Rename "$7" "$6"
-      ${If} ${Errors}
-        MessageBox MB_ICONEXCLAMATION|MB_OK "无法把安装目录重命名为：$\r$\n$6$\r$\n$\r$\n请先关闭百宝箱客户端后重新安装。"
-        Abort
+      ${IfNot} ${Errors}
+        Goto doRenameOk
       ${EndIf}
+      IntOp $0 $0 + 1
+      ${If} $0 < 3
+        Sleep 1000
+        Goto doRenameLoop
+      ${EndIf}
+      ; 重试仍失败：降级——放弃改名，直接在原目录完成安装，不再弹框中止。
+      ; 新版文件已被安装器复制到 $7，用它当安装目录即可正常使用。
+      DetailPrint "目录改名被占用，改为在原目录完成安装：$7"
+      StrCpy $6 "$7"
+    doRenameOk:
 
     updateLinks:
     StrCpy $INSTDIR "$6"
@@ -130,6 +155,17 @@
       ${endIf}
     !endif
 
+    ; 已移除按需高权限粘贴助手（每次拉起计划任务约 1-2 秒，体验太慢）。
+    ; 静默清理历史上可能注册过的 ButingBoxPasteHelper 任务，避免残留。
+    nsExec::ExecToLog `schtasks.exe /Delete /TN "ButingBoxPasteHelper" /F`
+    Pop $0
+
     StrCpy $launchLink "$appExe"
   !endif
+!macroend
+
+!macro customUnInstall
+  ; 清理按需高权限粘贴助手任务；卸载器非管理员时可能删不掉，忽略即可。
+  nsExec::ExecToLog `schtasks.exe /Delete /TN "ButingBoxPasteHelper" /F`
+  Pop $0
 !macroend

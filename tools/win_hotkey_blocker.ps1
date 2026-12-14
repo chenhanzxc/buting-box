@@ -109,7 +109,16 @@ if ($hook -eq [IntPtr]::Zero) {
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 80
 $timer.Add_Tick({
-  $script:enabled = Test-Path -LiteralPath $FlagPath
+  $now = Test-Path -LiteralPath $FlagPath
+  # When the capture ends (flag removed), reset modifier counters. Otherwise a
+  # Ctrl/Alt/Win key-up that arrived late or was swallowed leaves the counter > 0,
+  # and once re-armed the hook blocks ordinary keys / reports stuck modifiers.
+  if ($script:enabled -and -not $now) {
+    $script:ctrl = 0
+    $script:alt = 0
+    $script:win = 0
+  }
+  $script:enabled = $now
 })
 $timer.Start()
 

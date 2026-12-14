@@ -1,6 +1,6 @@
 {
   "name": "buting-box",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "不停、百宝箱 - 个人客户端工具箱",
   "main": "src/main/main.js",
   "author": "不停",
@@ -26,7 +26,15 @@
       "src/**/*",
       "tools/**/*",
       "build/**/*",
-      "package.json"
+      "package.json",
+      "!tools/qzone_poster.log",
+      "!tools/qzone_image_history.json",
+      "!tools/qzone_poster.lock",
+      "!tools/qzone_cookies.json",
+      "!tools/qzone_error.png",
+      "!tools/qzone_fail_*.png",
+      "!tools/**/__pycache__/**",
+      "!tools/**/*.png"
     ],
     "win": {
       "target": [

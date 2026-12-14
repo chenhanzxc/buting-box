@@ -20,7 +20,6 @@ const DATA_FILES = [
   'settings.json',
   'tools.json',
   'clipboard-data.json',
-  'clipboard-phrases.json',
   'notifications.json',
   'software-snapshot.json',
   'env-guide.json'
@@ -416,6 +415,14 @@ function sanitizeClipboard() {
   }
 }
 
+// 发说说诊断日志里的 QQ 号（uin=数字 / user.qzone.qq.com/数字）对外分享前打码。
+// 只针对这两种明确模式，不误伤耗时、字节数、行号等正常数字，保留排查价值。
+function maskLogUin(text) {
+  return String(text || '')
+    .replace(/(user\.qzone\.qq\.com\/)(\d{5,})/gi, '$1<uin已脱敏>')
+    .replace(/(uin=)(\d{5,})/gi, '$1<uin已脱敏>');
+}
+
 function environmentInfo() {
   const lines = [
     '导出时间：' + new Date().toLocaleString('zh-CN'),
@@ -457,10 +464,24 @@ async function exportDiagnostic() {
     const diagClipboard = Buffer.from(sanitizeClipboard(), 'utf8');
     if (cidx >= 0) entries[cidx] = { name: 'clipboard-data.json', data: diagClipboard };
     else entries.push({ name: 'clipboard-data.json', data: diagClipboard });
-    // 排查包里不放登录态（cookies / 浏览器数据）和剪贴板图片原图（可能含用户截图）
-    const safe = entries.filter((e) => !e.name.startsWith('qzone-profile/') && !e.name.startsWith('clipboard-images/'));
+    // 排查包里不放登录态（cookies / 浏览器数据）和剪贴板图片原图（可能含用户截图）。
+    // qzone_cookies.json 含 skey/superkey/uin 等 QQ 空间登录凭证，一旦外发等同交出登录态，必须排除。
+    const SAFE_EXCLUDE = /(^|\/)(qzone_cookies|clipboard-phrases)\.json$/i;
+    const isProfile = /(^|\/)qzone-profile\//i;
+    const isClipboardImage = /(^|\/)clipboard-images\//i;
+    const safe = entries.filter((e) =>
+      !isProfile.test(e.name) &&
+      !isClipboardImage.test(e.name) &&
+      !SAFE_EXCLUDE.test(e.name));
+    // 日志/JSON 里的 QQ 号（uin= / user.qzone.qq.com/）打码后再导出，保留其余排查信息。
+    // 对所有 .log/.json 都兜底打码：即使将来新增含 uin 的数据文件也不会漏出去。
+    for (const e of safe) {
+      if (/\.(log|json)$/i.test(e.name)) {
+        e.data = Buffer.from(maskLogUin(e.data.toString('utf8')), 'utf8');
+      }
+    }
     safe.push({ name: '环境信息.txt', data: Buffer.from(environmentInfo(), 'utf8') });
-    safe.push({ name: '注意.txt', data: Buffer.from('本包已对密钥、AppID、OpenID、本机路径打码，剪贴板历史仅保留条数/类型/时间/尺寸等统计信息，正文（文字、路径、图片）已全部脱敏。\n仍可能包含软件列表、工具清单等隐私信息，分享前请自行检查。\n不含 QQ 空间登录态、浏览器缓存、剪贴板图片原图。', 'utf8') });
+    safe.push({ name: '注意.txt', data: Buffer.from('本包已对密钥、AppID、OpenID、本机路径打码，剪贴板历史仅保留条数/类型/时间/尺寸等统计信息，正文（文字、路径、图片）已全部脱敏，日志里的 QQ 号已打码。\n仍可能包含软件列表、工具清单等隐私信息，分享前请自行检查。\n不含 QQ 空间登录态（cookie 快照与浏览器 profile 已排除）、浏览器缓存、剪贴板图片原图与常用语。', 'utf8') });
     const zip = writeZip(safe);
     fs.writeFileSync(r.filePath, zip);
     logger.info('[排查包] 已导出 ' + safe.length + ' 项到 ' + r.filePath);

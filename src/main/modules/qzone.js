@@ -266,8 +266,17 @@ function checkEnvironment(settings) {
     browserDetail = browserOk ? exe : (b.stderr || b.error || b.stdout || '未检测到 Chromium 内核').slice(0, 200);
   }
 
+  // 与实际发送一致的 profile 解析优先级：用户指定 > 旧方案遗留 > userData/qzone-profile。
+  // 之前漏了最后一项，导致首次登录创建的默认目录被自检误判为「QQ 登录态缺失」。
   const configuredProfile = settings && settings.profileDir;
-  const profile = configuredProfile || (fs.existsSync(config.legacyProfileDir) ? config.legacyProfileDir : '');
+  let profile = configuredProfile || '';
+  if (!profile && config.legacyProfileDir && fs.existsSync(config.legacyProfileDir)) {
+    profile = config.legacyProfileDir;
+  }
+  if (!profile) {
+    const defaultProfile = path.join(app.getPath('userData'), 'qzone-profile');
+    if (fs.existsSync(defaultProfile)) profile = defaultProfile;
+  }
   const profileOk = !!profile && fs.existsSync(profile);
 
   const fixes = [];
@@ -684,4 +693,13 @@ function login(settings) {
   return runCommand(settings, args, 330000, '登录引导');
 }
 
-module.exports = { id: 'qzone', name: '早睡说说', send, login, getScriptPath, checkEnvironment, installDependencies, resolvePython, ensurePortablePython, runtimePythonExe, runtimeBrowsersPath };
+// 立即测试：走完整流程（检测登录→定位输入框→填文案→配图），但不点「发表」。
+// 用 --dry-run-image 保证和真实发布走同一套代码路径，便于验证流程是否有问题。
+function test(settings) {
+  const script = getScriptPath();
+  let args = `${JSON.stringify(script)} --dry-run-image`;
+  if (!settings.withImage) args = `${JSON.stringify(script)} --dry-run`;
+  return runCommand(settings, splitArgs(args), 180000, '立即测试');
+}
+
+module.exports = { id: 'qzone', name: '早睡说说', send, login, test, getScriptPath, checkEnvironment, installDependencies, resolvePython, ensurePortablePython, runtimePythonExe, runtimeBrowsersPath };

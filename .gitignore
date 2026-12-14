@@ -3,6 +3,7 @@ node_modules/
 
 # 构建产物
 dist/
+dist-backup-archive/
 out/
 *.blockmap
 
@@ -10,6 +11,13 @@ out/
 logs/
 *.log
 .rebuild-*.log
+
+# 发说说运行数据（含本机图片历史/锁/cookie/诊断截图，绝不入库或发布）
+tools/qzone_image_history.json
+tools/qzone_poster.lock
+tools/qzone_cookies.json
+tools/qzone_error.png
+tools/qzone_fail_*.png
 
 # Python 缓存
 __pycache__/
@@ -32,8 +40,9 @@ desktop.ini
 build/*.png
 !build/icon_source.png
 
-# 开发计划表（含本机时间与内部诊断，不发布）
+# 开发计划表 / 进展归档（含本机时间与内部诊断，不发布）
 开发计划表.md
+开发进展归档.md
 
 # 临时备份（重建历史时用）
 _git_backup_privacy_OLD/

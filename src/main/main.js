@@ -92,9 +92,20 @@ function nextRunTarget() {
   return target;
 }
 
+// AppSecret 只在主进程内存/磁盘中使用，绝不把明文回传给渲染层。
+// 渲染层 secret 输入框本来就不回显（留空表示"不修改"），这里返回占位值即可满足展示需要；
+// applySettings 会把该占位值还原成已保存的真实密钥，避免用户保存设置时把密钥覆盖成占位符。
+const SECRET_PLACEHOLDER = '（已保存，留空不修改）';
+
+function publicSettings(settings) {
+  const out = { ...(settings || {}) };
+  if (out.qqBotAppSecret) out.qqBotAppSecret = SECRET_PLACEHOLDER;
+  return out;
+}
+
 function withRuntimeInfo(settings) {
   return {
-    ...settings,
+    ...publicSettings(settings),
     sentToday: fs.existsSync(getSentMarkerPath()),
     effectiveBackupDir: dataBackup.effectiveBackupDir()
   };
@@ -481,6 +492,8 @@ async function rememberClipboardCaller() {
 }
 
 // 把焦点还给原窗口并发送 Ctrl+V，模拟 Win10 剪贴板历史“点一下就粘贴”
+// 注意：普通权限客户端无法向高权限窗口（管理员微信/QQ/WorkBuddy）注入模拟按键（UIPI），
+// 这类窗口由 pasteClipboardValue 先检测到并在面板提示手动 Ctrl+V；不提权、无 1-2 秒助手延迟。
 async function pasteToHwnd(hwnd) {
   if (process.platform !== 'win32') return;
   const h = /^-?\d+$/.test(String(hwnd)) ? String(hwnd) : '0';
@@ -574,10 +587,36 @@ function hideClipboardWindow() {
   if (clipWin && !clipWin.isDestroyed()) clipWin.hide();
 }
 
+// 目标窗口权限比客户端高时 UIPI 会拦掉模拟按键，发了也贴不进去。
+// 这里只做检测：elevated → 交给面板提示用户手动 Ctrl+V，不发无效按键。
+// 查询失败返回 unknown/same，一律走原来的粘贴路径，避免误判导致功能倒退。
+async function targetWindowIsElevated(hwnd) {
+  if (process.platform !== 'win32') return false;
+  const h = /^-?\d+$/.test(String(hwnd)) ? String(hwnd) : '0';
+  if (h === '0') return false;
+  try {
+    const cmp = String(await helperCommand('cmp ' + h, 1200)).trim();
+    logger.info('[剪贴板] 目标窗口权限比较', h, cmp || 'unknown');
+    return cmp === 'elevated';
+  } catch (e) {
+    return false;
+  }
+}
+
 // 点击历史记录：写回剪贴板 → 收起面板 → 焦点还给原窗口 → 直接粘贴
 async function pasteClipboardValue(id) {
   const r = await clipboardHistory.writeById(id);
   if (!r.ok) return r;
+
+  const elevated = await targetWindowIsElevated(clipboardFocusHwnd);
+  if (elevated) {
+    // 面板先留着，让渲染层的 toast 看得见；随后自动收起，用户去目标窗口按 Ctrl+V。
+    setTimeout(() => {
+      if (clipWin && !clipWin.isDestroyed() && clipWin.isVisible()) clipWin.hide();
+    }, 3400);
+    return { ok: true, type: r.type, elevated: true };
+  }
+
   if (clipWin && !clipWin.isDestroyed() && clipWin.isVisible()) clipWin.hide();
   // hide() 后焦点回到原输入框是异步的，立刻读前台窗口可能还是面板。
   // 留一帧时间让 Windows 完成焦点切换，否则助手会误判目标窗口、多此一举地
@@ -1044,7 +1083,11 @@ function applyAutoStart(enabled) {
 
 function applySettings(settings) {
   const before = store.load();
-  const candidate = { ...before, ...settings, sender: { ...before.sender, ...((settings && settings.sender) || {}) } };
+  // 渲染层拿到的是脱敏占位符（界面 secret 框不回显）。若原样传回，说明用户没改密钥，
+  // 用已保存的真实值还原，避免把密钥覆盖成占位符导致推送失效。
+  const incoming = { ...(settings || {}) };
+  if (incoming.qqBotAppSecret === SECRET_PLACEHOLDER) incoming.qqBotAppSecret = before.qqBotAppSecret || '';
+  const candidate = { ...before, ...incoming, sender: { ...before.sender, ...((incoming && incoming.sender) || {}) } };
   // 调度相关项变化时重新生成今天的精确执行时间；只改文案等不重新摇号
   if (scheduleChanged(before, candidate)) candidate.nextRunAt = '';
   candidate.nextRunAt = candidate.enabled ? ensureRunTarget(candidate).toISOString() : '';
@@ -1068,7 +1111,8 @@ function applySettings(settings) {
   setupSoftwareWatch(saved.settings.softwareWatch || 'off');
   // 同步 Windows 兜底计划任务：时间/开关跟随客户端设置
   try { fallback.sync(saved.settings); } catch (e) { logger.warn('[兜底任务] 同步失败:', e.message); }
-  return { ...saved, shortcuts, settings: withRuntimeInfo(saved.settings) };
+  // saved.settings 含明文 AppSecret，展开时也一并脱敏，避免渲染层从 result.settings 读到明文
+  return { ok: saved.ok, error: saved.error, shortcuts, settings: withRuntimeInfo(saved.settings) };
 }
 
 app.whenReady().then(() => {
@@ -1142,7 +1186,7 @@ ipcMain.handle('capture:save-options', (_e, payload) => {
   const saved = store.save(next);
   if (!saved.ok) return { ok: false, error: saved.error || '保存失败' };
   if (win && !win.isDestroyed()) win.webContents.send('capture:options', captureOptions());
-  return { ok: true, settings: saved.settings };
+  return { ok: true, settings: publicSettings(saved.settings) };
 });
 
 ipcMain.on('window:fit-height', (_e, height) => fitMainWindowToSidebar(height));
@@ -1340,7 +1384,9 @@ let qqBotHandshakeCancel = null;
 ipcMain.handle('qqbot:handshake', async (_e, payload) => {
   const s = store.load();
   const appId = (payload && payload.appId) || s.qqBotAppId;
-  const appSecret = (payload && payload.appSecret) || s.qqBotAppSecret;
+  // 占位符只用于展示，绝不能当真实密钥去请求 token
+  const payloadSecret = (payload && payload.appSecret) || '';
+  const appSecret = (payloadSecret && payloadSecret !== SECRET_PLACEHOLDER) ? payloadSecret : s.qqBotAppSecret;
   if (!appId || !appSecret) return { ok: false, error: '请先填写 AppID 和 AppSecret 并保存设置' };
   const r = await qqBot.handshake({
     appId, appSecret, logger,
@@ -1378,6 +1424,7 @@ ipcMain.handle('qqbot:clear', () => {
 });
 ipcMain.handle('task:run-now', () => runTask(true));
 ipcMain.handle('task:login', () => qzone.login(store.load()));
+ipcMain.handle('task:test', () => qzone.test(store.load()));
 ipcMain.handle('task:last', () => lastResult);
 ipcMain.handle('env:check', () => qzone.checkEnvironment(store.load()));
 ipcMain.handle('env:install', () => qzone.installDependencies(store.load(), (progress) => {

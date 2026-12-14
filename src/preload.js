@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('box', {
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   runNow: () => ipcRenderer.invoke('task:run-now'),
   login: () => ipcRenderer.invoke('task:login'),
+  testQzone: () => ipcRenderer.invoke('task:test'),
   getLastResult: () => ipcRenderer.invoke('task:last'),
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   checkEnv: () => ipcRenderer.invoke('env:check'),

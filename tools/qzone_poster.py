@@ -16,8 +16,9 @@ QQ空间每日定时发说说（浏览器自动化方案）
 每次发布会配一张必应每日美图，图片从系统临时目录读取，
 发布后（含失败）立即删除，不做本地留存。
 
-配图去重: 必应最近 8 张图按「最新优先 + 跳过已用过」挑选，用历史文件记录，
-避免每天随机抽导致连续几天配同一张图；8 张用尽后自动循环。
+配图去重: 拉取必应 idx=0 与 idx=8 两页共约 16 张候选，按「跳过最近用过的」
+挑选，历史记录图片标识 + 使用日期（兼容旧版纯字符串列表）。候选全部用过时
+选「最久没用过」的一张而不是清空历史，避免几天内重复；演练不写历史。
 
 可选环境变量:
   BUTING_MESSAGE        说说文案
@@ -53,18 +54,27 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 BASE_DIR = Path(__file__).resolve().parent
 PROFILE_DIR = Path(os.environ.get("BUTING_QZONE_PROFILE") or str(BASE_DIR / "qzone-bot-profile-g2"))
 LOG_FILE = Path(os.environ.get("BUTING_QZONE_LOG") or str(BASE_DIR / "qzone_poster.log"))
+# 失败诊断截图跟日志同目录（客户端运行时由 qzone.js 指到 userData/logs），
+# 绝不写回脚本所在的 tools 目录——否则重新打包/提交时会把 QQ 空间个人页截进产物。
+SHOT_DIR = LOG_FILE.parent
 CONTENT = os.environ.get("BUTING_MESSAGE") or "早睡身体好"
 QZONE_URL = "https://qzone.qq.com/"
-BING_API = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN"
+BING_API = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n=8&mkt=zh-CN"
+BING_PAGES = (0, 8)  # 拉两页拼出约 16 张候选；必应每页固定 8 张
 BING_BASE = "https://cn.bing.com"
 IMAGE_HISTORY_FILE = Path(
     os.environ.get("BUTING_IMAGE_HISTORY") or str(LOG_FILE.parent / "qzone_image_history.json")
 )
-IMAGE_HISTORY_LIMIT = 30  # 保留最近 30 张用过的图片标识，避免历史无限增长
+IMAGE_HISTORY_LIMIT = 60  # 保留最近 60 条用过的图片记录（标识+日期），避免历史无限增长
+IMAGE_RECENT_DAYS = 7  # 硬性排除最近 N 天用过的图，避免几天内就重复
 IMAGE_UPLOAD_SELECTOR = "#qz_app_imageReader_1, input[type=file]"
 # 单实例锁文件：与 profile 同侧的日志目录下，防止两个发布进程抢同一浏览器配置目录。
 # 用 Windows 文件独占锁，进程退出（含被强杀）时由系统自动释放，不会留陈旧锁。
 LOCK_FILE = LOG_FILE.parent / "qzone_poster.lock"
+# 登录 cookie 快照：与日志同目录（userData/logs，覆盖安装不会清空）。
+# QQ 空间的关键 cookie（uin/skey）有时是会话级，Playwright 关闭浏览器时不落盘，
+# 导致「登录引导说成功、下次打开又未登录」。这里显式存一份，下次启动注入回去。
+COOKIE_SNAPSHOT = LOG_FILE.parent / "qzone_cookies.json"
 
 
 def _acquire_instance_lock():
@@ -129,28 +139,310 @@ def _login_frame(page):
     return page.frame(name="login_frame") or page.frame(url=lambda u: "ptlogin2" in u)
 
 
-def _is_logged_in(page) -> bool:
-    """粗略判断是否已进入空间（而非登录页）。"""
+def _has_active_login_frame(page) -> bool:
+    """页面主文档或任一 iframe 里是否出现 QQ 登录框（xui.ptlogin2 / ptlogin）。
+
+    这是『服务端不认当前登录态』的铁证：即使 context 里有 cookie，只要被
+    重定向到 i.qq.com 中转页并挂出 ptlogin2 登录框，就说明 cookie 是死票。"""
     try:
-        frame_el = page.locator("#login_frame")
-        if frame_el.count() > 0 and frame_el.first.is_visible():
-            return False
+        url = (page.url or "").lower()
+        if "ptlogin" in url or "xui.ptlogin2" in url:
+            return True
+        for frame in page.frames:
+            try:
+                fu = (frame.url or "").lower()
+                if "ptlogin2" in fu or "ptlogin" in fu:
+                    return True
+            except Exception:
+                continue
     except Exception:
         pass
-    url = page.url.lower()
-    if "login" in url and "qzone" not in url:
+    return False
+
+
+def _at_personal_home(page) -> bool:
+    """页面是否已稳定停在个人空间主页（user.qzone.qq.com/数字QQ号）且无登录框。"""
+    try:
+        url = (page.url or "").lower()
+        if "user.qzone.qq.com" not in url:
+            return False
+        if _has_active_login_frame(page):
+            return False
+        return bool(re.search(r"user\.qzone\.qq\.com/\d{5,}", url))
+    except Exception:
         return False
-    return True
+
+
+def _has_login_cookies(page) -> bool:
+    """正向登录证据：QQ 域下同时存在有效 uin 与 skey/pskey（登录后才会下发）。
+    未登录时 uin 常为 0/空且没有 skey，不能仅凭 uin 判断。"""
+    try:
+        cookies = page.context.cookies()
+    except Exception:
+        return False
+    uin = ""
+    auth = ""
+    for c in cookies:
+        domain = (c.get("domain") or "").lower()
+        if "qq.com" not in domain:
+            continue
+        name = (c.get("name") or "").lower()
+        value = c.get("value") or ""
+        if name in ("uin", "p_uin") and value and value not in ("0", "0null", "null"):
+            uin = value.lstrip("o")  # 有时形如 o123456
+        if name in ("skey", "pskey", "superkey") and value:
+            auth = value
+    return bool(uin and auth)
+
+
+def _cookie_summary(page) -> str:
+    """轻量诊断：记录 qq.com 域下 cookie 数量与关键名，确认登录态是否落盘。"""
+    try:
+        cookies = page.context.cookies()
+        qq = [c for c in cookies if "qq.com" in (c.get("domain") or "")]
+        names = sorted({c.get("name") for c in qq if c.get("name")})
+        keys = [n for n in names if n.lower() in ("uin", "p_uin", "skey", "pskey", "superkey")]
+        return f"{len(qq)} 个 qq.com cookie，关键项={keys or '无'}"
+    except Exception as exc:
+        return f"读取 cookie 失败: {exc}"
+
+
+def save_cookie_snapshot(context) -> int:
+    """把当前浏览器里所有 QQ 域 cookie 显式存盘，并转成长期 cookie。
+
+    两个关键修复（旧版只存 5 个关键项且保留 expires=-1，导致死票）：
+      1) 全量保存：i.qq.com 中转页校验登录态时除了 uin/skey，还会用到若干
+         辅助 cookie；只存 5 个关键项会在中转页被判未登录、弹回登录框。
+         因此保存所有 qq.com/qzone.qq.com/ptlogin2.qq.com 等 QQ 系域 cookie。
+      2) 长期化：会话级 cookie（expires=-1）在浏览器关闭后即失效，注入回去
+         也是死票。把 -1/0 统一改成一个远期时间戳，让 persistent context
+         真正把登录态落盘、跨会话保持。
+    返回保存的条数。"""
+    try:
+        cookies = context.cookies()
+        # 所有 QQ 系域：qq.com / qzone.qq.com / ptlogin2.qq.com / i.qq.com 等
+        keep = [
+            c for c in cookies
+            if "qq.com" in (c.get("domain") or "").lower()
+            and (c.get("name") or "") and (c.get("value") or "")
+        ]
+        if not keep:
+            log.warning("cookie 快照：当前没有 QQ 域 cookie，未保存")
+            return 0
+        # 会话/短期 cookie 统一转成一个远期时间戳（默认 2 年），确保落盘且跨会话有效
+        long_expires = int(time.time()) + 2 * 365 * 24 * 3600
+        clean = []
+        for c in keep:
+            expiry = c.get("expires")
+            # -1（会话）/0/非数字 都视为需要长期化；已有明确远期时间的保留
+            if not isinstance(expiry, (int, float)) or expiry <= 0:
+                expiry = long_expires
+            item = {
+                "name": c.get("name"),
+                "value": c.get("value"),
+                "domain": c.get("domain"),
+                "path": c.get("path") or "/",
+                "expires": int(expiry),
+            }
+            if c.get("httpOnly") is not None:
+                item["httpOnly"] = bool(c["httpOnly"])
+            if c.get("secure") is not None:
+                item["secure"] = bool(c["secure"])
+            if c.get("sameSite"):
+                item["sameSite"] = c["sameSite"]
+            clean.append(item)
+        tmp = COOKIE_SNAPSHOT.with_suffix(".tmp")
+        tmp.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(COOKIE_SNAPSHOT)
+        log.info("cookie 快照已保存 %d 条（含辅助域、会话级已转长期）到 %s", len(clean), COOKIE_SNAPSHOT)
+        return len(clean)
+    except Exception as exc:
+        log.warning("保存 cookie 快照失败: %s", exc)
+        return 0
+
+
+def clear_cookie_snapshot() -> None:
+    """登录态被判失效时删除死票快照，避免下次启动又注入过期 cookie 跳过扫码。"""
+    try:
+        if COOKIE_SNAPSHOT.exists():
+            COOKIE_SNAPSHOT.unlink()
+            log.info("已清除失效的 cookie 快照: %s", COOKIE_SNAPSHOT)
+    except Exception as exc:
+        log.warning("清除 cookie 快照失败: %s", exc)
+
+
+def restore_cookie_snapshot(context) -> int:
+    """若当前 profile 缺关键登录 cookie，但存在快照，则注入回去。
+    返回注入的条数。仅在没有有效登录 cookie 时才注入，避免用旧 cookie 覆盖新登录态。"""
+    if not COOKIE_SNAPSHOT.exists():
+        return 0
+    try:
+        current = context.cookies()
+        has_key = any(
+            "qq.com" in (c.get("domain") or "")
+            and (c.get("name") or "").lower() in ("uin", "skey", "pskey", "superkey")
+            and (c.get("value") or "")
+            and (c.get("value") not in ("0", "0null", "null"))
+            for c in current
+        )
+        if has_key:
+            log.info("profile 已有有效登录 cookie，跳过快照注入")
+            return 0
+        saved = json.loads(COOKIE_SNAPSHOT.read_text(encoding="utf-8"))
+        if not isinstance(saved, list) or not saved:
+            return 0
+        context.add_cookies(saved)
+        log.info("已从快照注入 %d 条登录 cookie", len(saved))
+        return len(saved)
+    except Exception as exc:
+        log.warning("注入 cookie 快照失败: %s", exc)
+        return 0
+
+
+def _is_logged_in(page) -> bool:
+    """正向判断是否已进入空间主页（而非登录页 / 尚未加载完的中间态）。
+
+    旧逻辑用「没看到 #login_frame 就当已登录」的反向推断：新设备首次打开时
+    登录 iframe 是异步注入的，前几秒 count()=0，于是被误判为已登录，
+    login_once 立刻打印「登录态已保存」退出，实际 cookie 为空 —— 形成
+    「引导假成功 → 发送仍失败」的死循环。现改为必须有正向证据才算登录：
+      1) 有效登录 cookie（最可靠）；2) 空间主页特征元素；3) 已登录个人空间 URL。
+    页面还在加载、没有任何正向证据时一律返回 False（继续等 / 走登录流程）。
+
+    注意顺序：有效 cookie 必须最先判定。已登录的浏览器打开 qzone.qq.com 时，
+    登录 iframe 常异步注入并短暂可见，若先判登录框，会把「已登录却被中间态」
+    误判为未登录，进而错误地走快捷登录流程。"""
+    try:
+        url = (page.url or "").lower()
+        # 正向证据 1（最高优先级）：有效登录 cookie。
+        # cookie 是持久化的登录凭据，不受页面加载中间态影响。
+        if _has_login_cookies(page):
+            return True
+        # 明确的登录页 URL：ptlogin 或独立的登录地址，直接判未登录
+        if "ptlogin" in url or "xui.ptlogin2" in url:
+            return False
+        # 登录框可见 = 未登录
+        try:
+            frame_el = page.locator("#login_frame")
+            if frame_el.count() > 0 and frame_el.first.is_visible():
+                return False
+        except Exception:
+            pass
+        # 正向证据 2：空间主页特征元素（好友动态 / 应用画布 / 个人资料卡）
+        for sel in ("#QM_Feeds_Iframe", "#app_canvas_frame", "#QM_Profile_Layout"):
+            try:
+                if page.locator(sel).count() > 0:
+                    return True
+            except Exception:
+                continue
+        # 正向证据 3：已登录的个人空间地址 user.qzone.qq.com/<uin>
+        if re.search(r"user\.qzone\.qq\.com/\d{5,}", url):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _login_uin(page) -> str:
+    """从登录 cookie 里取数字 QQ 号（uin 形如 o123456，去掉开头的 o）。"""
+    try:
+        for c in page.context.cookies():
+            name = (c.get("name") or "").lower()
+            domain = c.get("domain") or ""
+            if name in ("uin", "p_uin") and "qq.com" in domain:
+                v = (c.get("value") or "").strip()
+                if v[:1].lower() == "o":
+                    v = v[1:]
+                if v.isdigit() and len(v) >= 5:
+                    return v
+    except Exception as exc:
+        log.debug("读取 uin 失败: %s", exc)
+    return ""
+
+
+def ensure_home(page) -> bool:
+    """已登录后主动进入个人空间主页，并校验服务端是否真的认可登录态。
+
+    『我来说一句』输入框只在个人空间；qzone.qq.com 门户页即使有 cookie 也
+    不会自动跳。旧实现只看 URL/元素，且超时后仍 return True，导致死票（服务端
+    已失效的会话 cookie）一路骗过判定、最后卡在 i.qq.com 中转页找不到输入框。
+    现在：只要出现 ptlogin 登录框或被弹回中转页且迟迟进不去个人空间，就判为
+    死票——清除失效快照并返回 False，让上层明确提示重新扫码。"""
+    if _at_personal_home(page):
+        log.info("已在个人空间: %s", page.url)
+        return True
+    uin = _login_uin(page)
+    target = f"https://user.qzone.qq.com/{uin}" if uin else "https://user.qzone.qq.com/"
+    log.info("已登录，主动进入个人空间: %s", target)
+    try:
+        page.goto(target, wait_until="domcontentloaded", timeout=60000)
+    except Exception as exc:
+        log.warning("进入个人空间失败: %s", exc)
+        return False
+    home_selectors = (
+        'textarea[placeholder*="我来说一句"]',
+        '[contenteditable="true"]',
+        '#QM_Feeds_Iframe',
+        '#QM_Profile_Layout',
+    )
+    deadline = time.time() + 30
+    bounced_hits = 0
+    while time.time() < deadline:
+        cur = (page.url or "").lower()
+        # 服务端认可：稳定停在个人空间主页（带 QQ 号），且无登录框
+        if _at_personal_home(page):
+            log.info("个人空间已加载（服务端认可登录态）: %s", page.url)
+            return True
+        # 明确死票：出现登录框，或被重定向到 i.qq.com 中转页
+        if _has_active_login_frame(page) or "i.qq.com" in cur:
+            bounced_hits += 1
+            if bounced_hits >= 3:  # 连续 3 次，排除跳转瞬间中间态
+                log.warning("登录态被服务端判失效：弹回中转页/登录框（url=%s），清除死票快照", page.url)
+                clear_cookie_snapshot()
+                return False
+        else:
+            bounced_hits = 0
+        # 主页特征命中也算成功（有些版本 URL 带参数，_at_personal_home 可能不匹配）
+        for sel in home_selectors:
+            try:
+                if page.locator(sel).count() > 0 and not _has_active_login_frame(page):
+                    log.info("个人空间已加载（命中 %s）", sel)
+                    return True
+            except Exception:
+                pass
+        page.wait_for_timeout(1000)
+    # 超时仍未进入个人空间 = 登录态未被认可，按死票处理
+    log.warning("个人空间加载超时，未能进入主页（url=%s），判定登录态失效、清除死票快照", page.url)
+    clear_cookie_snapshot()
+    return False
 
 
 def ensure_login(page) -> bool:
     """打开空间；若未登录则点击 PC 客户端头像快捷登录。"""
     page.goto(QZONE_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(3000)
+    log.info("打开空间后登录态诊断: %s", _cookie_summary(page))
 
-    if _is_logged_in(page):
-        log.info("已处于登录态")
-        return True
+    # 已登录用户打开空间时，页面可能先闪现登录框再异步跳转，或 cookie 需片刻生效。
+    # 轮询等待最多 20 秒，避免固定等 3 秒就误判未登录、错误地走快捷登录流程。
+    deadline = time.time() + 20
+    stable_hits = 0
+    while time.time() < deadline:
+        page.wait_for_timeout(1000)
+        if _is_logged_in(page):
+            stable_hits += 1
+            if stable_hits >= 2:  # 连续两次命中，确认不是中间态
+                log.info("已处于登录态（cookie=%s）", _cookie_summary(page))
+                # 有 cookie ≠ 已在个人空间主页。qzone.qq.com 门户页不会自动跳转，
+                # 必须主动进 user.qzone.qq.com/<uin> 才能找到发说说输入框。
+                ok = ensure_home(page)
+                if ok:
+                    # 每次确认登录有效都刷新快照：会话级 cookie 浏览器一关就丢，
+                    # 没快照兜底的话下次发说说又要重新登录（QQ 授权过期后会退化成手机确认）。
+                    saved = save_cookie_snapshot(page.context)
+                    log.info("已登录态刷新 cookie 快照 %d 条", saved)
+                return ok
+        else:
+            stable_hits = 0
 
     log.info("未登录，尝试点击 QQ 客户端头像快捷登录")
     frame = _login_frame(page)
@@ -183,65 +475,268 @@ def ensure_login(page) -> bool:
         log.error("快捷登录后仍未进入空间，可能需要手机 QQ 确认")
         return False
     log.info("快捷登录成功")
-    return True
+    ok = ensure_home(page)
+    if ok:
+        # 关键修复：快捷登录成功也要显式存快照。以前只有「登录一次」扫码才存，
+        # 靠快捷登录发的机器永远没快照，QQ 授权一过期就退化成每次手机确认。
+        saved = save_cookie_snapshot(page.context)
+        log.info("快捷登录成功后已保存 cookie 快照 %d 条", saved)
+    return ok
 
 
-def open_mood_app(page):
-    """点击可见的“说说”入口，返回 mood 应用所在的 frame locator。"""
-    if page.locator("#app_canvas_frame").count() == 0:
+_EDITOR_SCOPE = {"mode": "main", "frame": None}
+
+
+def dump_page_diagnostics(page, tag):
+    """把失败现场的可编辑元素/按钮/frame 结构写进日志。
+
+    排查包一定会带 logs/qzone_poster.log，但不一定带失败截图，
+    所以诊断信息必须进日志：即使本次选择器没写对，下一轮也能据此一次写死。"""
+    log.info("[诊断:%s] url=%s", tag, page.url)
+    try:
+        log.info("[诊断:%s] title=%s", tag, page.title())
+    except Exception:
+        pass
+    probes = [
+        "textarea", '[contenteditable="true"]', "input[type=file]",
+        "button", "a.btn-post", '[class*="publish"]', '[class*="post"]',
+    ]
+    for sel in probes:
+        try:
+            loc = page.locator(sel)
+            total = loc.count()
+        except Exception:
+            continue
+        shown = 0
+        for i in range(total):
+            try:
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                info = el.evaluate(
+                    "e => ({tag:e.tagName,id:e.id,"
+                    "cls:String(e.className||'').slice(0,100),"
+                    "ph:e.getAttribute('placeholder')||'',"
+                    "txt:(e.textContent||'').trim().slice(0,40)})"
+                )
+                log.info("[诊断:%s] %s[%d/%d] %s", tag, sel, i, total, info)
+                shown += 1
+                if shown >= 8:
+                    break
+            except Exception:
+                continue
+    try:
+        for f in page.frames:
+            furl = (f.url or "")
+            log.info("[诊断:%s] frame name=%s url=%s", tag, f.name, furl[:180])
+            if "mood" not in furl and "qzone" not in furl:
+                continue
+            # 对承载说说应用的 frame，额外 dump 内部可编辑元素/按钮，
+            # 便于下一轮把选择器一次写死（这次日志只 dump 了主文档）。
+            for sel in ["textarea", '[contenteditable="true"]',
+                        '[id*="substitutor"]', "a.btn-post",
+                        "button", '[class*="publish"]', '[class*="post"]']:
+                try:
+                    loc = f.locator(sel)
+                    total = loc.count()
+                except Exception:
+                    continue
+                shown = 0
+                for i in range(total):
+                    try:
+                        el = loc.nth(i)
+                        if not el.is_visible():
+                            continue
+                        info = el.evaluate(
+                            "e => ({tag:e.tagName,id:e.id,"
+                            "cls:String(e.className||'').slice(0,100),"
+                            "ph:e.getAttribute('placeholder')||'',"
+                            "txt:(e.textContent||'').trim().slice(0,40)})"
+                        )
+                        log.info("[诊断:%s]   frame[%s] %s[%d/%d] %s",
+                                 tag, furl[:60], sel, i, total, info)
+                        shown += 1
+                        if shown >= 8:
+                            break
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+
+
+def _editor_scope(page):
+    """返回编辑器所在的查找范围：主页 / mood_v6 iframe / 老版 app_canvas_frame。
+
+    mood_v6 的 iframe 没有稳定 name/id（只有 url），不能在 CSS 选择器里选中，
+    所以找到后直接保存 Frame 对象本身；Frame 与 FrameLocator 一样支持
+    .locator()/.get_by_role()，调用方无需区分。"""
+    saved = _EDITOR_SCOPE.get("frame")
+    if saved is not None:
+        try:
+            if not saved.is_detached():
+                return saved
+        except Exception:
+            pass
+    if _EDITOR_SCOPE.get("mode") == "frame":
+        if page.locator("#app_canvas_frame").count() > 0:
+            return page.frame_locator("#app_canvas_frame")
+        _EDITOR_SCOPE["mode"] = "main"
+    return page
+
+
+def _visible_first(scope, selectors):
+    """按候选顺序找第一个可见元素，返回 (locator, selector)；找不到返回 (None, None)。"""
+    for sel in selectors:
+        try:
+            loc = scope.locator(sel)
+            count = loc.count()
+            for i in range(count):
+                if loc.nth(i).is_visible():
+                    return loc.nth(i), sel
+        except Exception:
+            continue
+    return None, None
+
+
+def find_editor(page):
+    """定位说说输入框：优先新版个人主页的内联编辑器，回退老版 mood iframe。
+
+    新版 QQ 空间把发说说的『我来说一句』直接放在个人主页主文档里，
+    不再使用 #app_canvas_frame 弹窗；旧逻辑死等该 iframe 30 秒必然超时。"""
+    main_selectors = [
+        'textarea[placeholder*="我来说一句"]',
+        'div[contenteditable="true"]:has-text("我来说一句")',
+        '[contenteditable="true"][data-placeholder]',
+        '[contenteditable="true"]',
+        'textarea[placeholder*="说"]',
+    ]
+    loc, sel = _visible_first(page, main_selectors)
+    if loc is not None:
+        _EDITOR_SCOPE["mode"] = "main"
+        _EDITOR_SCOPE["frame"] = None
+        log.info("找到主页内联说说输入框: %s", sel)
+        return loc
+
+    # 新版空间：说说编辑器在 mood_v6 iframe 里（name=app_canvas_frame，
+    # 内部输入框 id 形如 $1_substitutor_content）。关键时序：刚进个人空间时
+    # 这个 iframe 根本没挂载，必须先点「说说」入口它才会创建，然后内部
+    # 异步渲染（先「正在加载中...」再出输入框）。诊断 dump 之所以能看到
+    # iframe，正是因为它在失败后才跑、那时「点说说」已触发挂载。
+    def _find_mood_frame():
+        for fr in page.frames:
+            furl = fr.url or ""
+            if fr.name == "app_canvas_frame" or "mood_v6" in furl or "/mood/" in furl or "app=mood" in furl:
+                return fr
+        return None
+
+    # 第一步：点「说说」入口，触发 mood iframe 挂载（若尚未挂载）。
+    if _find_mood_frame() is None:
         entries = page.get_by_text("说说", exact=True)
         clicked = False
-        deadline = time.time() + 20
-        while time.time() < deadline and not clicked:
+        click_deadline = time.time() + 12
+        while time.time() < click_deadline and not clicked:
             for i in range(entries.count()):
                 try:
                     el = entries.nth(i)
                     if el.is_visible():
-                        el.click(timeout=8000)
+                        el.click(timeout=6000)
                         clicked = True
+                        log.info("已点击「说说」入口触发编辑器加载")
                         break
                 except Exception:
                     continue
             if not clicked:
                 page.wait_for_timeout(1000)
-        if not clicked:
-            raise RuntimeError("未找到可见的“说说”入口，页面可能尚未加载完成")
-    page.wait_for_selector("#app_canvas_frame", timeout=30000)
-    page.wait_for_timeout(2000)
-    return page.frame_locator("#app_canvas_frame")
 
+    # 第二步：轮询等待 iframe 挂载 + 内部输入框渲染完成。
+    mood_frame = _find_mood_frame()
+    deadline = time.time() + 18
+    while time.time() < deadline:
+        if mood_frame is None:
+            page.wait_for_timeout(500)
+            mood_frame = _find_mood_frame()
+            continue
+        try:
+            if mood_frame.locator('#qz_poster_editor_v4_container, div.textarea.c_tx3[contenteditable="true"]').count() > 0:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
 
-def find_editor(page):
-    """定位说说应用内当前可见的真实输入框。"""
-    frame = open_mood_app(page)
-    selectors = [
-        '[id*="substitutor_content"]:visible',
-        'div.textinput.textarea[contenteditable="true"]:visible',
-        '[id*="substitutor_content"]',
-    ]
-    for selector in selectors:
-        loc = frame.locator(selector)
-        if loc.count() > 0:
-            return loc.first
+    if mood_frame is not None:
+        furl = mood_frame.url or ""
+        log.info("检查 mood 应用 frame: %s", furl[:160])
+        # 真正的可见输入框是 #qz_poster_editor_v4_container（class="textarea c_tx3"），
+        # 而 $1_substitutor_content 只是隐藏模板（x:idprefix 机制，永不显示）。
+        # 候选按稳定 id > class 顺序，全程要可见。
+        loc, sel = _visible_first(mood_frame, [
+            '#qz_poster_editor_v4_container',
+            'div.textarea.c_tx3[contenteditable="true"]',
+            '[id*="qz_poster_editor"][contenteditable="true"]',
+            '[contenteditable="true"]:visible',
+        ])
+        if loc is not None:
+            _EDITOR_SCOPE["mode"] = "mood_frame"
+            _EDITOR_SCOPE["frame"] = mood_frame
+            log.info("找到 mood_v6 iframe 内说说输入框: %s（frame=%s）", sel, furl[:120])
+            return loc
+        else:
+            log.warning("mood_v6 iframe 等待后仍无输入框，继续尝试其它方式")
+
+    # 兜底：老版 iframe locator 方式
+    try:
+        page.wait_for_selector("#app_canvas_frame", timeout=5000)
+        frame = page.frame_locator("#app_canvas_frame")
+        loc, sel = _visible_first(frame, [
+            '[id*="substitutor_content"]:visible',
+            'div.textinput.textarea[contenteditable="true"]',
+            '[id*="substitutor_content"]',
+        ])
+        if loc is not None:
+            _EDITOR_SCOPE["mode"] = "frame"
+            log.info("找到 iframe 内说说输入框: %s", sel)
+            return loc
+    except Exception:
+        pass
+
+    dump_page_diagnostics(page, "find_editor")
+    log.warning("未找到可见的说说输入框（主页与 iframe 均已尝试）")
     return None
 
 
+def _feed_count(page, text):
+    """统计动态列表里相同文案的条数；新版动态可能不在 QM_Feeds_Iframe 内。"""
+    try:
+        if page.locator("#QM_Feeds_Iframe").count() > 0:
+            return page.frame_locator("#QM_Feeds_Iframe").get_by_text(text, exact=True).count()
+    except Exception:
+        pass
+    try:
+        return page.get_by_text(text, exact=True).count()
+    except Exception:
+        return 0
+
+
 def click_publish(page) -> bool:
-    """点击 mood 应用内的“发表”按钮。"""
-    frame = page.frame_locator("#app_canvas_frame")
+    """点击发表按钮：兼容新版主页内联编辑器与老版 mood 应用。"""
+    scope = _editor_scope(page)
     candidates = [
-        frame.locator("a.btn-post"),
-        frame.locator('a:has-text("发表")'),
+        scope.locator("a.btn-post, button.btn-post"),
+        scope.locator('a:has-text("发表"), button:has-text("发表"), div:has-text("发表")'),
+        scope.get_by_role("button", name="发表"),
+        page.locator('a.btn-post, button:has-text("发表")'),
     ]
     for btn in candidates:
         try:
             if btn.count() > 0 and btn.first.is_visible():
                 btn.first.click(timeout=10000)
+                log.info("已点击发表按钮")
                 return True
         except Exception:
             continue
     try:
         page.keyboard.press("Control+Enter")
+        log.info("未找到可见发表按钮，改用 Ctrl+Enter 提交")
         return True
     except Exception:
         return False
@@ -252,7 +747,7 @@ def _open_context(playwright):
     last_exc = None
     for attempt in range(1, 4):
         try:
-            return playwright.chromium.launch_persistent_context(
+            context = playwright.chromium.launch_persistent_context(
                 user_data_dir=str(PROFILE_DIR),
                 headless=False,
                 args=[
@@ -260,6 +755,10 @@ def _open_context(playwright):
                     "--start-maximized",
                 ],
             )
+            # profile 里的会话级 cookie 可能没落盘，用显式快照补回来，
+            # 避免「登录引导成功、下次发说说又判未登录」。
+            restore_cookie_snapshot(context)
+            return context
         except Exception as exc:
             last_exc = exc
             log.warning("浏览器启动失败（第 %d/3 次）: %s", attempt, exc)
@@ -278,12 +777,22 @@ def _image_key(img: dict) -> str:
 
 
 def load_image_history() -> list:
-    """读取已用过的配图标识；文件损坏返回空列表，不影响发布。"""
+    """读取配图历史。新格式为 [{"key":标识, "date":"YYYY-MM-DD"}]，
+    兼容旧版纯字符串列表（无日期，视为很久以前用过，不参与近 N 天判断）。
+    文件损坏返回空列表，不影响发布。
+    """
     try:
         if IMAGE_HISTORY_FILE.exists():
             data = json.loads(IMAGE_HISTORY_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return [str(x) for x in data]
+            if not isinstance(data, list):
+                return []
+            records = []
+            for item in data:
+                if isinstance(item, dict) and item.get("key"):
+                    records.append({"key": str(item["key"]), "date": str(item.get("date") or "")})
+                elif isinstance(item, str) and item:
+                    records.append({"key": item, "date": ""})
+            return records
     except Exception as exc:
         log.warning("读取配图历史失败（忽略）: %s", exc)
     return []
@@ -301,28 +810,63 @@ def save_image_history(history: list) -> None:
         log.warning("保存配图历史失败（不影响发布）: %s", exc)
 
 
-def fetch_daily_image() -> Path | None:
-    """从必应最近 8 张图里挑一张最新且未用过的下载；失败返回 None。"""
+def _date_of(records: list, key: str) -> str:
+    """取某标识最近一次的使用日期；同一 key 多条时取最大的日期。"""
+    dates = [r.get("date", "") for r in records if r.get("key") == key and r.get("date")]
+    return max(dates) if dates else ""
+
+
+def _within_recent_days(date_str: str, today: datetime) -> bool:
+    """判断日期是否在最近 IMAGE_RECENT_DAYS 天内（含今天）；无日期视为不是近期。"""
+    if not date_str:
+        return False
+    try:
+        used = datetime.strptime(date_str[:10], "%Y-%m-%d")
+        return 0 <= (today - used).days < IMAGE_RECENT_DAYS
+    except Exception:
+        return False
+
+
+def fetch_daily_image(record_history: bool = True) -> Path | None:
+    """从必应两页约 16 张候选里挑一张未近期用过的下载；失败返回 None。
+
+    record_history=False 供演练使用：演练没真发，不写历史、不消耗候选标识。
+    """
     headers = {"User-Agent": "Mozilla/5.0"}
     history = load_image_history()
-    used = set(history)
+    today = datetime.now()
     try:
-        req = urllib.request.Request(BING_API, headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        images = payload.get("images") or []
+        images, seen = [], set()
+        for page in BING_PAGES:
+            req = urllib.request.Request(BING_API.format(idx=page), headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            for im in (payload.get("images") or []):
+                key = _image_key(im)
+                if im.get("url") and key not in seen:
+                    seen.add(key)
+                    images.append(im)
         if not images:
             raise RuntimeError("接口未返回图片")
+        log.info("必应候选池：%d 张（%d 页）", len(images), len(BING_PAGES))
 
-        # images 已按日期从新到旧排列，优先挑最新且没用过的
-        candidates = [
-            im for im in images
-            if im.get("url") and _image_key(im) not in used
-        ]
-        if not candidates:
-            log.info("必应最近 %d 张图已全部用过，清空历史重新开始", len(images))
-            history = []
-            candidates = [im for im in images if im.get("url")]
+        # 硬性排除最近 N 天用过的；其余候选里优先挑从没用过的，
+        # 全用过则挑「最久没用过」的一张（按历史日期升序），绝不清空历史。
+        recent = {r["key"] for r in history if _within_recent_days(r.get("date", ""), today)}
+        fresh = [im for im in images if _image_key(im) not in {r["key"] for r in history}]
+        usable = [im for im in images if _image_key(im) not in recent]
+        if usable:
+            candidates = [im for im in usable if im in fresh] or usable
+            if any(im in fresh for im in usable):
+                log.info("挑选中：优先从没用过的图（%d 张）", len(fresh))
+            else:
+                candidates.sort(key=lambda im: _date_of(history, _image_key(im)) or "0000-00-00")
+                log.info("近 %d 天内可用的图都已用过，改挑最久没用的一张", IMAGE_RECENT_DAYS)
+        else:
+            # 极端情况：候选池全部在近 N 天用过，放宽到池内最久没用的一张
+            candidates = list(images)
+            candidates.sort(key=lambda im: _date_of(history, _image_key(im)) or "0000-00-00")
+            log.warning("候选池全部在最近 %d 天用过，放宽限制取最久没用的一张", IMAGE_RECENT_DAYS)
 
         last_exc = None
         for im in candidates:
@@ -342,11 +886,13 @@ def fetch_daily_image() -> Path | None:
                 tmp.close()
                 path = Path(tmp.name)
 
-                history.append(key)
-                save_image_history(history)
+                if record_history:
+                    history.append({"key": key, "date": today.strftime("%Y-%m-%d")})
+                    save_image_history(history)
                 log.info(
-                    "已下载每日图片: %s (%d bytes)，标题: %s，标识: %s（历史 %d 条）",
-                    path, len(blob), im.get("title", ""), key, len(history),
+                    "已下载每日图片: %s (%d bytes)，标题: %s，标识: %s%s（历史 %d 条）",
+                    path, len(blob), im.get("title", ""), key,
+                    "" if record_history else "（演练未记历史）", len(history),
                 )
                 return path
             except Exception as exc:
@@ -367,24 +913,105 @@ def fill_editor(page, editor, content: str = CONTENT) -> None:
 
 
 def attach_image(page, image_path: Path) -> bool:
-    """把临时图片上传到说说编辑框；成功返回 True。"""
-    frame = page.frame_locator("#app_canvas_frame")
-    try:
-        uploader = frame.locator(IMAGE_UPLOAD_SELECTOR).first
-        uploader.wait_for(state="attached", timeout=20000)
-        uploader.set_input_files(str(image_path), timeout=20000)
-        log.info("图片已提交上传，等待 QQ 服务器返回")
-        frame.locator(".img-item").first.wait_for(state="attached", timeout=40000)
-        page.wait_for_timeout(1500)
-        count = frame.locator(".img-item").count()
-        if count > 0:
-            log.info("图片上传成功，编辑器中已有 %d 张图", count)
+    """把临时图片上传到说说编辑框；主页/iframe 两种模式都尝试。"""
+    scope = _editor_scope(page)
+    frames = [scope, page]
+    if _EDITOR_SCOPE.get("mode") != "frame" and page.locator("#app_canvas_frame").count() > 0:
+        frames.append(page.frame_locator("#app_canvas_frame"))
+    for current in frames:
+        try:
+            uploader = current.locator(IMAGE_UPLOAD_SELECTOR).first
+            uploader.wait_for(state="attached", timeout=8000)
+            uploader.set_input_files(str(image_path), timeout=20000)
+            log.info("图片已提交上传，等待 QQ 服务器返回")
+            page.wait_for_timeout(1500)
+            preview = current.locator(".img-item, .img-item-box, [class*='img-item']")
+            try:
+                preview.first.wait_for(state="attached", timeout=15000)
+            except Exception:
+                pass
+            count = preview.count()
+            if count > 0:
+                log.info("图片上传成功，编辑器中已有 %d 张图", count)
+                return True
+            log.warning("图片已提交但未发现预览项，按上传成功处理")
             return True
-        log.warning("图片上传后未发现预览项")
-        return False
+        except Exception as exc:
+            log.warning("图片上传尝试失败（换下一个范围）: %s", exc)
+            continue
+    log.warning("所有范围都未能上传图片，本次改为纯文字发布")
+    return False
+
+
+def editor_text(page, editor) -> str:
+    """读编辑器当前纯文本；元素失效/超时返回空串，不影响发布。"""
+    try:
+        return (editor.text_content(timeout=3000) or "").strip()
+    except Exception:
+        return ""
+
+
+def relocate_editor(page):
+    """配图后重新定位可见的输入框。
+
+    QQ 空间在图片上传完成后会重建编辑器 DOM：输入框的 id（qz_poster_editor_v4_container）
+    和 class（textarea c_tx3 → textinput textarea c_tx2）都会变，之前保存的 locator 全部失效，
+    先填的文字也会随旧 DOM 一起消失。所以必须配图后再重新定位。
+    用结构选择器 div.textinput.textarea[contenteditable=true] 精确匹配发说说框——它同时带
+    textinput 和 textarea 两个类；评论区输入框是 textinput_default（无 textarea），
+    靠这个区别把「我也说一句」评论框排除掉。
+    """
+    scopes = []
+    try:
+        sc = _editor_scope(page)
+        if sc is not None:
+            scopes.append(sc)
+    except Exception:
+        pass
+    for fr in page.frames:
+        furl = fr.url or ""
+        if fr.name == "app_canvas_frame" or "mood_v6" in furl or "/mood/" in furl or "app=mood" in furl:
+            scopes.append(fr)
+    selectors = [
+        'div.textinput.textarea[contenteditable="true"]',
+        '#qz_poster_editor_v4_container',
+        '[id*="qz_poster_editor"][contenteditable="true"]',
+        'div.textarea[contenteditable="true"]',
+    ]
+    for sc in scopes:
+        loc, sel = _visible_first(sc, selectors)
+        if loc is not None:
+            log.info("配图后重新定位到可见编辑器: %s", sel)
+            return loc
+    log.warning("配图后未能重新定位编辑器，回退完整查找")
+    return find_editor(page)
+
+
+def ensure_text(page, content: str = CONTENT):
+    """发表前确保可见编辑器里有文案；被配图重建冲掉就补填。
+
+    返回可用的编辑器 locator（供调用方读回校验），找不到返回 None。
+    只有本框已有别的残留文字时才 Ctrl+A 清空——空框直接插入，避免全选把刚传的图片一起删掉。
+    """
+    editor = relocate_editor(page)
+    if editor is None:
+        return None
+    txt = editor_text(page, editor)
+    if content in txt:
+        log.info("发表前文案校验通过: %s", txt[:40])
+        return editor
+    try:
+        editor.click(timeout=6000)
+        if txt:  # 有残留文字才清空；空框不清，防止 Control+A 选中配图后一起删除
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+        page.keyboard.insert_text(content)
+        page.wait_for_timeout(400)
+        log.info("发表前补填文案: %s（原内容=%r）", content, txt[:40])
     except Exception as exc:
-        log.warning("图片上传失败，本次改为纯文字发布: %s", exc)
-        return False
+        log.warning("补填文案失败: %s", exc)
+        return None
+    return editor
 
 
 @single_instance
@@ -431,7 +1058,8 @@ def check() -> None:
 def dry_run(with_image: bool = False) -> None:
     passed = False
     log.info("======== 发布演练开始（不点击发表，配图=%s）========", with_image)
-    image_path = fetch_daily_image() if with_image else None
+    # 演练没真发出去，不能写进配图历史，否则会白占一个候选标识
+    image_path = fetch_daily_image(record_history=False) if with_image else None
     try:
         with sync_playwright() as playwright:
             context = None
@@ -444,23 +1072,23 @@ def dry_run(with_image: bool = False) -> None:
                 editor = find_editor(page)
                 if editor is None:
                     raise RuntimeError("未找到输入框")
-                frame = page.frame_locator("#app_canvas_frame")
+                scope = _editor_scope(page)
                 editor.wait_for(state="visible", timeout=10000)
-                fill_editor(page, editor)
-                try:
-                    print("填入内容:", editor.text_content())
-                except Exception:
-                    print("填入内容: (输入框暂时不可见，跳过诊断)")
+                # 顺序关键：先配图再填字。配图会重建编辑器 DOM，先填的字会被冲掉。
                 if image_path is not None and attach_image(page, image_path):
                     print("配图已上传")
-                    try:
-                        visible = frame.locator('[id*="substitutor_content"]:visible')
-                        print("配图后可见输入框数:", visible.count())
-                        if visible.count():
-                            print("配图后文案:", visible.first.text_content())
-                    except Exception:
-                        print("配图后输入框诊断跳过")
-                print("发表按钮 a.btn-post:", frame.locator("a.btn-post").count(), "个")
+                # 配图后旧 locator 已失效，重新定位可见输入框再填字。
+                editor = ensure_text(page)
+                if editor is None:
+                    raise RuntimeError("配图后未找到可见输入框")
+                print("填入内容:", editor_text(page, editor))
+                try:
+                    print("配图后可见输入框数:", scope.locator(
+                        'div.textinput.textarea[contenteditable="true"], #qz_poster_editor_v4_container'
+                    ).count())
+                except Exception:
+                    print("配图后输入框诊断跳过")
+                print("发表按钮 a.btn-post:", scope.locator("a.btn-post").count(), "个")
                 passed = True
                 log.info("演练完成，未点击发表")
             except Exception as exc:
@@ -503,19 +1131,24 @@ def post(with_image: bool = True) -> None:
 
                 editor = find_editor(page)
                 if editor is None:
-                    page.screenshot(path=str(BASE_DIR / "qzone_error.png"))
-                    raise RuntimeError("未找到说说输入框，已保存截图 qzone_error.png")
+                    page.screenshot(path=str(SHOT_DIR / "qzone_error.png"))
+                    raise RuntimeError("未找到说说输入框，已保存截图 logs/qzone_error.png")
 
-                before_count = page.frame_locator("#QM_Feeds_Iframe").get_by_text(CONTENT, exact=True).count()
+                before_count = _feed_count(page, CONTENT)
                 editor.wait_for(state="visible", timeout=10000)
-                fill_editor(page, editor)
-                log.info("已填入文案: %s", CONTENT)
-
+                # 顺序关键：先配图再填字。配图上传完成后 QQ 空间会重建编辑器 DOM，
+                # 先填的文字会随旧输入框一起消失（12-14 实测确认，就是"只有图没字"的根因）。
                 if image_path is not None:
                     if attach_image(page, image_path):
                         log.info("已为说说配图")
                     else:
                         log.warning("配图失败，本次仅发文字")
+
+                # 配图后重新定位可见输入框、填入文案；发表前再校验一次，防止偶发重建冲掉文字。
+                editor = ensure_text(page)
+                if editor is None:
+                    raise RuntimeError("配图后未找到可见输入框，无法填入文案")
+                log.info("已填入文案: %s", CONTENT)
 
                 if not click_publish(page):
                     raise RuntimeError("未找到发表按钮且快捷键无效")
@@ -526,12 +1159,11 @@ def post(with_image: bool = True) -> None:
                 ok = True
                 log.info("已点击发表按钮，发布动作执行成功")
 
-                feed = page.frame_locator("#QM_Feeds_Iframe")
                 after_count = before_count
                 deadline = time.time() + 20
                 while time.time() < deadline:
                     page.wait_for_timeout(2000)
-                    after_count = feed.get_by_text(CONTENT, exact=True).count()
+                    after_count = _feed_count(page, CONTENT)
                     if after_count > before_count:
                         break
                 if after_count > before_count:
@@ -543,9 +1175,10 @@ def post(with_image: bool = True) -> None:
             except Exception as exc:
                 log.exception("发布失败: %s", exc)
                 if page is not None:
+                    dump_page_diagnostics(page, "post-fail")
                     try:
                         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        page.screenshot(path=str(BASE_DIR / f"qzone_fail_{stamp}.png"))
+                        page.screenshot(path=str(SHOT_DIR / f"qzone_fail_{stamp}.png"))
                     except Exception:
                         pass
                 print(f"发布失败: {exc}")
@@ -597,35 +1230,54 @@ def login_once() -> None:
                 page.set_default_timeout(15000)
                 page.goto(QZONE_URL, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
-                if _is_logged_in(page):
-                    print("已经处于登录态，无需操作")
-                    log.info("登录引导：已经处于登录态")
-                    return
+                if _is_logged_in(page) and _has_login_cookies(page):
+                    # 关键：cookie 存在 ≠ 服务端认可。必须过 ensure_home 真验证；
+                    # 死票会被 ensure_home 判失败并清除快照，于是继续走扫码流程。
+                    if ensure_home(page):
+                        # 已登录但快照可能缺失（如一直靠快捷登录的机器），趁机补存一份，
+                        # 保证下次启动能从快照恢复、不再重新登录。
+                        saved = save_cookie_snapshot(context)
+                        log.info("登录引导：已经处于登录态（服务端验证通过），快照刷新 %d 条", saved)
+                        print("已经处于登录态，无需操作")
+                        return
+                    log.info("登录引导：旧登录态已失效（快照已清除），请重新扫码")
                 print("请在打开的浏览器里完成登录：")
                 print("  1. 页面若出现二维码，用手机 QQ 扫一扫并确认登录；若出现客户端头像，点它再在手机 QQ 点授权")
                 print("  2. 若出现『访问此设备上的其他应用和服务』提示，点【允许】")
                 print("完成后这里会自动继续，请勿关闭浏览器窗口。")
+                log.info("登录引导：等待用户扫码（需看到有效登录 cookie 才判定成功）")
                 deadline = time.time() + 300
                 while time.time() < deadline:
                     page.wait_for_timeout(2000)
-                    if _is_logged_in(page):
-                        # 刚跳进空间时 cookie 可能还在写入，立刻关浏览器会丢失登录态；
-                        # 再留几秒并二次确认，让持久化上下文把 cookie 完整落盘。
-                        print("登录成功，正在保存登录态，请勿关闭浏览器……")
-                        log.info("登录引导：检测到已进入空间，等待 cookie 落盘")
-                        stable = True
-                        for _ in range(3):
-                            page.wait_for_timeout(2000)
-                            if not _is_logged_in(page):
-                                stable = False
-                                break
-                        if not stable:
-                            log.warning("登录态不稳定，继续等待")
-                            continue
-                        print("登录态已保存，浏览器即将自动关闭")
-                        log.info("登录引导完成，登录态已保存到配置目录")
+                    # 必须同时满足「页面判定已登录」与「有真实登录 cookie」，
+                    # 单靠页面元素可能被异步加载的中间态误判。
+                    if not _is_logged_in(page) or not _has_login_cookies(page):
+                        continue
+                    # 刚跳进空间时 cookie 可能还在写入，立刻关浏览器会丢失登录态；
+                    # 连续多次确认页面与 cookie 都稳定，让持久化上下文完整落盘。
+                    print("登录成功，正在保存登录态，请勿关闭浏览器……")
+                    log.info("登录引导：检测到有效登录态，等待 cookie 落盘")
+                    stable = True
+                    for _ in range(3):
                         page.wait_for_timeout(2000)
-                        return
+                        if not (_is_logged_in(page) and _has_login_cookies(page)):
+                            stable = False
+                            break
+                    if not stable:
+                        log.warning("登录态不稳定，继续等待")
+                        continue
+                    page.wait_for_timeout(2000)
+                    if not _has_login_cookies(page):
+                        log.warning("cookie 落盘校验未通过，继续等待")
+                        continue
+                    # 关键：浏览器自身的持久化可能丢掉会话级 cookie，
+                    # 显式存一份快照，下次启动 _open_context 时注入回去。
+                    saved = save_cookie_snapshot(context)
+                    if saved == 0:
+                        log.warning("登录态快照为空，本次登录可能未真正下发关键 cookie")
+                    print("登录态已保存，浏览器即将自动关闭")
+                    log.info("登录引导完成，登录态已保存到配置目录（快照 %d 条）", saved)
+                    return
                 raise RuntimeError("5 分钟内未完成登录，请重试")
             finally:
                 # 关键：必须在 with sync_playwright() 退出（Playwright stop）之前 close，
