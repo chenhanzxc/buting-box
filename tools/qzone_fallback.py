@@ -209,9 +209,13 @@ def main():
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             marker.write_text(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
-            log("兜底补发成功，已写当日标记")
+            log("兜底补发成功（动态已核实），已写当日标记")
         except Exception as exc:
             log("写当日标记失败：%s" % exc)
+    elif code == 2:
+        # 退出码 2 = 待确认（点了发表但没核实到新说说）：不写 marker、
+        # 不重试（避免重复发），留待用户到空间核对。
+        log("兜底补发待确认（退出码 2），未写当日标记、不重试，请到 QQ 空间核对")
     else:
         log("兜底补发失败，退出码 %s" % code)
     return code

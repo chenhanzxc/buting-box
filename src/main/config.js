@@ -48,6 +48,8 @@ const config = {
     autoStart: false,
     minimizeToTray: true,
     notifyOnSend: true,
+    // 每天 22:30 自动演练发说说流程（不点发表），失败/配图重复时 QQ 通知（默认关）
+    selfCheckEnabled: false,
     // QQ 机器人推送发说说结果到自己的单聊（需先握手拿 openid）
     qqBotPush: false,
     qqBotAppId: '',

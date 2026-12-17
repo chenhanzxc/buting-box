@@ -56,7 +56,11 @@
     try { payload = JSON.parse(item.dataset.payload || '{}'); } catch (err) { payload = {}; }
     const readBtn = e.target.closest('.readbtn');
     // 手动点「标记已读」不触发跳转
-    if (!readBtn && payload && payload.action) {
+    // 兜底：立即测试是纯信息通知，旧数据可能残留 action，点开只标已读、绝不拉起主窗
+    const titleEl = item.querySelector('.title');
+    const title = titleEl ? titleEl.textContent : '';
+    const isTestNotice = title.indexOf('立即测试') === 0;
+    if (!readBtn && !isTestNotice && payload && payload.action) {
       try { window.box.notifAction(payload); } catch (err) { /* ignore */ }
     }
     try { await window.box.notifMarkRead(id); } catch (err) { /* ignore */ }

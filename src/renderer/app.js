@@ -183,6 +183,7 @@ function fillForms(s) {
   $('s-update').checked = !!s.autoCheckUpdate;
   $('s-tray').checked = !!s.minimizeToTray;
   $('s-notify').checked = !!s.notifyOnSend;
+  if ($('s-selfcheck')) $('s-selfcheck').checked = !!s.selfCheckEnabled;
   $('s-autologin').checked = !!s.autoLoginApps;
   if ($('s-qqbot-push')) {
     $('s-qqbot-push').checked = !!s.qqBotPush;
@@ -248,6 +249,7 @@ function gatherSettings() {
     autoCheckUpdate: $('s-update').checked,
     minimizeToTray: $('s-tray').checked,
     notifyOnSend: $('s-notify').checked,
+    selfCheckEnabled: $('s-selfcheck') ? $('s-selfcheck').checked : !!settings.selfCheckEnabled,
     autoLoginApps: $('s-autologin').checked,
     qqBotPush: $('s-qqbot-push') ? $('s-qqbot-push').checked : !!settings.qqBotPush,
     qqBotAppId: $('s-qqbot-appid') ? $('s-qqbot-appid').value.trim() : settings.qqBotAppId,
@@ -1138,10 +1140,11 @@ function bindNotificationEvents() {
 
 function formatResult(r) {
   if (!r) return '还没有执行记录。';
+  const resultLabel = r.ok ? '成功' : r.pending ? '待确认（请到空间核对）' : '失败';
   const lines = [
     `时间：${r.at || '-'}`,
     `方式：${r.manual ? '手动' : '定时'}`,
-    `结果：${r.ok ? '成功' : '失败'}`
+    `结果：${resultLabel}`
   ];
   if (r.reason) lines.push(`原因：${r.reason}`);
   if (r.stdout) lines.push(`输出：\n${r.stdout}`);
@@ -1166,7 +1169,7 @@ async function runNow() {
   toast('正在执行...');
   const result = await window.box.runNow();
   setText('last-result', formatResult(result));
-  toast(result && result.ok ? '发送成功' : '发送失败，请看结果');
+  toast(result && result.ok ? '发送成功' : result && result.pending ? '待确认，请到空间核对' : '发送失败，请看结果');
 }
 
 async function checkUpdate() {

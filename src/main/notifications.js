@@ -72,6 +72,16 @@ function add(opts) {
 
 function list() {
   const data = read();
+  // 12-15 迁移：历史版本给「立即测试」这类纯信息通知误带了跳转 payload，
+  // 点开会拉起主窗盖住用户。这里把遗留 action 清掉，点开只标记已读。
+  let migrated = false;
+  for (const item of data.items) {
+    if (item && typeof item.title === 'string' && item.title.indexOf('立即测试') === 0 && item.payload && item.payload.action) {
+      item.payload = null;
+      migrated = true;
+    }
+  }
+  if (migrated) write(data);
   // 新的在前
   return { ok: true, items: data.items.slice().reverse(), unread: data.items.filter((i) => !i.read).length };
 }

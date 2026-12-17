@@ -60,13 +60,27 @@ SHOT_DIR = LOG_FILE.parent
 CONTENT = os.environ.get("BUTING_MESSAGE") or "早睡身体好"
 QZONE_URL = "https://qzone.qq.com/"
 BING_API = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n=8&mkt=zh-CN"
-BING_PAGES = (0, 8)  # 拉两页拼出约 16 张候选；必应每页固定 8 张
+BING_PAGES = (0, 8)  # 必应接口硬上限：单次 n 恒返回 8 张，idx>8 钳制到最早批次；
+# 实测 idx=16/24 返回的仍是 idx=8 那批，加页无效反增两次请求，故固定 (0,8) 约 16 张池子。
+# 池子上限 16 张下，近期排除配合 IMAGE_RECENT_DAYS=3 才有真实轮换余量。
 BING_BASE = "https://cn.bing.com"
+# 12-16 A1：主图源改为 picsum 大池（必应归档只有 15 张死池子，翻页/换市场都无效）。
+# picsum 数字 id 稳定唯一，list 接口一页 100 张、总量上千，历史里出现过的 id 永久排除；
+# 一页全用过就自动翻下一页「换池子」。必应降级保留，picsum 整体不可达时才用。
+PICSUM_API = "https://picsum.photos/v2/list?page={page}&limit=100"
+PICSUM_IMAGE = "https://picsum.photos/id/{pid}/1920/1080"
+PICSUM_MAX_PAGES = 10  # 最多翻 10 页 = 1000 张候选，历史保留 60 条，够用多年
+PICSUM_KEY_PREFIX = "picsum:"
+# 最近一次选图结果，供演练（自检）判定配图是否重复与留痕；不落盘，仅进程内。
+_LAST_IMAGE_CHOICE = {"key": "", "duplicate": False, "source": ""}
 IMAGE_HISTORY_FILE = Path(
     os.environ.get("BUTING_IMAGE_HISTORY") or str(LOG_FILE.parent / "qzone_image_history.json")
 )
 IMAGE_HISTORY_LIMIT = 60  # 保留最近 60 条用过的图片记录（标识+日期），避免历史无限增长
-IMAGE_RECENT_DAYS = 7  # 硬性排除最近 N 天用过的图，避免几天内就重复
+IMAGE_RECENT_DAYS = 3  # 硬性排除最近 N 天用过的图；必应池子仅 16 张，7 天会导致天天重复形同虚设，降到 3 配 16 张才有余量
+POST_VERIFY_SECONDS = 90  # 发表后核验动态的最长等待；超时无新说说判「待确认」，绝不报成功
+IMAGE_FETCH_RETRIES = 3  # 必应接口/图片下载偶发 5xx（如 567）时的重试次数，避免轻易降级纯文字
+IMAGE_FETCH_RETRY_DELAY = 2  # 重试间隔基数（秒），递增：第2次等2s、第3次等4s
 IMAGE_UPLOAD_SELECTOR = "#qz_app_imageReader_1, input[type=file]"
 # 单实例锁文件：与 profile 同侧的日志目录下，防止两个发布进程抢同一浏览器配置目录。
 # 用 Windows 文件独占锁，进程退出（含被强杀）时由系统自动释放，不会留陈旧锁。
@@ -75,6 +89,12 @@ LOCK_FILE = LOG_FILE.parent / "qzone_poster.lock"
 # QQ 空间的关键 cookie（uin/skey）有时是会话级，Playwright 关闭浏览器时不落盘，
 # 导致「登录引导说成功、下次打开又未登录」。这里显式存一份，下次启动注入回去。
 COOKIE_SNAPSHOT = LOG_FILE.parent / "qzone_cookies.json"
+# 图片上传成功范围的状态文件：与日志同目录（userData/logs，覆盖安装不会清空）。
+# 12-15：旧版把成功范围只存在进程内 _UPLOAD_SCOPE，发说说每次都是新 Python 进程，
+# 缓存永远从 None 开始，每次都白撞 editor/main 两个错误范围各 8 秒超时才到 old_frame。
+# 这里持久化到文件，下次启动读入，直接命中上次成功的范围。
+UPLOAD_SCOPE_FILE = LOG_FILE.parent / "qzone_upload_scope.json"
+VALID_UPLOAD_SCOPES = ("editor", "main", "old_frame")
 
 
 def _acquire_instance_lock():
@@ -173,13 +193,13 @@ def _at_personal_home(page) -> bool:
         return False
 
 
-def _has_login_cookies(page) -> bool:
-    """正向登录证据：QQ 域下同时存在有效 uin 与 skey/pskey（登录后才会下发）。
-    未登录时 uin 常为 0/空且没有 skey，不能仅凭 uin 判断。"""
-    try:
-        cookies = page.context.cookies()
-    except Exception:
-        return False
+def _cookies_logged_in(cookies) -> bool:
+    """从 cookie 列表判断有效登录态：QQ 域下须同时有 uin 与 skey/pskey/superkey。
+
+    12-15 修复：快照注入与登录检测曾各写一套标准——注入处只要任一关键项
+    （如长期没过期的 superkey）就跳过注入，登录检测却要 uin+auth 双全，
+    导致 profile 只剩 superkey 时误判「已有登录 cookie」、白等 20 秒再走
+    快捷登录。统一用本函数判定，杜绝两处标准再次分叉。"""
     uin = ""
     auth = ""
     for c in cookies:
@@ -193,6 +213,16 @@ def _has_login_cookies(page) -> bool:
         if name in ("skey", "pskey", "superkey") and value:
             auth = value
     return bool(uin and auth)
+
+
+def _has_login_cookies(page) -> bool:
+    """正向登录证据：QQ 域下同时存在有效 uin 与 skey/pskey（登录后才会下发）。
+    未登录时 uin 常为 0/空且没有 skey，不能仅凭 uin 判断。"""
+    try:
+        cookies = page.context.cookies()
+    except Exception:
+        return False
+    return _cookies_logged_in(cookies)
 
 
 def _cookie_summary(page) -> str:
@@ -278,15 +308,11 @@ def restore_cookie_snapshot(context) -> int:
         return 0
     try:
         current = context.cookies()
-        has_key = any(
-            "qq.com" in (c.get("domain") or "")
-            and (c.get("name") or "").lower() in ("uin", "skey", "pskey", "superkey")
-            and (c.get("value") or "")
-            and (c.get("value") not in ("0", "0null", "null"))
-            for c in current
-        )
-        if has_key:
-            log.info("profile 已有有效登录 cookie，跳过快照注入")
+        # 与 _has_login_cookies 共用同一判定：必须 uin+auth 双全才算已登录。
+        # 旧版只看「任一关键项」，profile 只剩长期 superkey 时会误判有效、
+        # 跳过注入，随后 ensure_login 又判未登录，白等 20 秒走快捷登录。
+        if _cookies_logged_in(current):
+            log.info("profile 已有有效登录 cookie（uin+auth 齐全），跳过快照注入")
             return 0
         saved = json.loads(COOKIE_SNAPSHOT.read_text(encoding="utf-8"))
         if not isinstance(saved, list) or not saved:
@@ -485,6 +511,39 @@ def ensure_login(page) -> bool:
 
 
 _EDITOR_SCOPE = {"mode": "main", "frame": None}
+# 12-15：记住图片上传实际成功的范围（main/frame/old），下次优先试它。
+# 旧版固定按 [编辑器scope, page, app_canvas] 顺序，前两个常各超时 8 秒才到第三个。
+_UPLOAD_SCOPE = {"key": None}
+
+
+def load_upload_scope() -> None:
+    """从状态文件读入上次成功的上传范围；坏文件/非法值一律忽略，不影响发布。"""
+    try:
+        if not UPLOAD_SCOPE_FILE.exists():
+            return
+        data = json.loads(UPLOAD_SCOPE_FILE.read_text(encoding="utf-8"))
+        key = data.get("key") if isinstance(data, dict) else None
+        if key in VALID_UPLOAD_SCOPES:
+            _UPLOAD_SCOPE["key"] = key
+            log.info("已读入上传范围缓存: %s（跳过错误范围试探）", key)
+        else:
+            log.info("上传范围缓存值无效(%r)，本次重新探测", key)
+    except Exception as exc:
+        log.warning("读入上传范围缓存失败（本次重新探测）: %s", exc)
+
+
+def save_upload_scope(key: str) -> None:
+    """记住成功的上传范围，原子写避免半截文件；失败不影响发布。"""
+    if key not in VALID_UPLOAD_SCOPES:
+        return
+    _UPLOAD_SCOPE["key"] = key
+    try:
+        UPLOAD_SCOPE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = UPLOAD_SCOPE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(UPLOAD_SCOPE_FILE)
+    except Exception as exc:
+        log.warning("保存上传范围缓存失败: %s", exc)
 
 
 def dump_page_diagnostics(page, tag):
@@ -704,17 +763,52 @@ def find_editor(page):
     return None
 
 
+def _save_post_shot(page, tag):
+    """发表后留一张截图便于追溯。文件名固定（qzone_after_post_*.png）覆盖旧图，
+    只写 SHOT_DIR（userData/logs），不进 tools 产物，也进不了排查包（只收 .log/.json）。"""
+    try:
+        # 固定文件名覆盖旧图，避免每天留一张长期堆积；只留最近一次发表后的现场。
+        page.screenshot(path=str(SHOT_DIR / f"qzone_after_post_{tag}.png"))
+        log.info("已保存发表后截图: qzone_after_post_%s.png", tag)
+    except Exception as exc:
+        log.warning("保存发表后截图失败（不影响发布）: %s", exc)
+
+
 def _feed_count(page, text):
-    """统计动态列表里相同文案的条数；新版动态可能不在 QM_Feeds_Iframe 内。"""
+    """统计动态列表里含文案的说说条数。
+
+    12-15 修复：旧版 get_by_text(text, exact=True) 精确匹配，说说文案在页面里
+    常带前后空白/嵌套节点，exact 命中 0 → 真成功被误判待确认。改为子串匹配，
+    但必须排除编辑器草稿区（contenteditable 内的文案是待发表的，不算已发布动态），
+    否则发表失败时编辑器残留文案会被误计成成功。
+    """
+    scopes = []
     try:
         if page.locator("#QM_Feeds_Iframe").count() > 0:
-            return page.frame_locator("#QM_Feeds_Iframe").get_by_text(text, exact=True).count()
+            scopes.append(page.frame_locator("#QM_Feeds_Iframe"))
     except Exception:
         pass
-    try:
-        return page.get_by_text(text, exact=True).count()
-    except Exception:
-        return 0
+    scopes.append(page)
+    for scope in scopes:
+        try:
+            loc = scope.locator(f"text={text}")  # 子串匹配（带引号才是 exact）
+            total = min(loc.count(), 60)
+            hits = 0
+            for i in range(total):
+                el = loc.nth(i)
+                try:
+                    # 跳过编辑器草稿：contenteditable 元素及其祖先里的文案不算动态。
+                    if el.locator('xpath=ancestor-or-self::*[@contenteditable="true"]').count() > 0:
+                        continue
+                    if el.is_visible():
+                        hits += 1
+                except Exception:
+                    continue
+            if hits > 0:
+                return hits
+        except Exception:
+            continue
+    return 0
 
 
 def click_publish(page) -> bool:
@@ -827,25 +921,45 @@ def _within_recent_days(date_str: str, today: datetime) -> bool:
         return False
 
 
-def fetch_daily_image(record_history: bool = True) -> Path | None:
-    """从必应两页约 16 张候选里挑一张未近期用过的下载；失败返回 None。
+def fetch_bing_image(record_history: bool = True) -> Path | None:
+    """降级图源：从必应两页约 16 张候选里挑一张未近期用过的下载；失败返回 None。
 
+    仅当 picsum 主图源整体不可达时调用。必应是 15 张死池子，会重复，
+    但作为「总比纯文字强」的最后兜底保留。
     record_history=False 供演练使用：演练没真发，不写历史、不消耗候选标识。
     """
     headers = {"User-Agent": "Mozilla/5.0"}
     history = load_image_history()
     today = datetime.now()
     try:
+        # 必应接口偶发 HTTP 567/5xx（12-14 23:07 就撞上一次，直接降级纯文字，
+        # 而纯文字路径编辑器定位不稳导致说说没发出去）。这里对整批拉取做重试，
+        # 尽量在配图流程内自愈，不走纯文字降级分支。
         images, seen = [], set()
-        for page in BING_PAGES:
-            req = urllib.request.Request(BING_API.format(idx=page), headers=headers)
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            for im in (payload.get("images") or []):
-                key = _image_key(im)
-                if im.get("url") and key not in seen:
-                    seen.add(key)
-                    images.append(im)
+        last_api_exc = None
+        for attempt in range(1, IMAGE_FETCH_RETRIES + 1):
+            images, seen = [], set()
+            try:
+                for page in BING_PAGES:
+                    req = urllib.request.Request(BING_API.format(idx=page), headers=headers)
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    for im in (payload.get("images") or []):
+                        key = _image_key(im)
+                        if im.get("url") and key not in seen:
+                            seen.add(key)
+                            images.append(im)
+                if not images:
+                    raise RuntimeError("接口未返回图片")
+                last_api_exc = None
+                break
+            except Exception as exc:
+                last_api_exc = exc
+                log.warning("必应候选池拉取失败（第 %d/%d 次）: %s", attempt, IMAGE_FETCH_RETRIES, exc)
+                if attempt < IMAGE_FETCH_RETRIES:
+                    time.sleep(IMAGE_FETCH_RETRY_DELAY * attempt)
+        if last_api_exc is not None:
+            raise last_api_exc
         if not images:
             raise RuntimeError("接口未返回图片")
         log.info("必应候选池：%d 张（%d 页）", len(images), len(BING_PAGES))
@@ -873,12 +987,24 @@ def fetch_daily_image(record_history: bool = True) -> Path | None:
             key = _image_key(im)
             image_url = BING_BASE + im["url"]
             try:
-                with urllib.request.urlopen(
-                    urllib.request.Request(image_url, headers=headers), timeout=30
-                ) as resp:
-                    blob = resp.read()
+                blob = b""
+                # 单张图片下载也做重试：偶发 5xx/连接中断不该轻易放弃这张图。
+                for dl_attempt in range(1, IMAGE_FETCH_RETRIES + 1):
+                    try:
+                        with urllib.request.urlopen(
+                            urllib.request.Request(image_url, headers=headers), timeout=30
+                        ) as resp:
+                            blob = resp.read()
+                        if len(blob) >= 10000:
+                            break
+                        raise RuntimeError(f"图片过小: {len(blob)} bytes")
+                    except Exception as dl_exc:
+                        last_exc = dl_exc
+                        log.warning("下载图片失败（第 %d/%d 次）: %s", dl_attempt, IMAGE_FETCH_RETRIES, dl_exc)
+                        if dl_attempt < IMAGE_FETCH_RETRIES:
+                            time.sleep(IMAGE_FETCH_RETRY_DELAY * dl_attempt)
                 if len(blob) < 10000:
-                    raise RuntimeError(f"图片过小: {len(blob)} bytes")
+                    raise last_exc or RuntimeError("图片下载后仍过小")
                 tmp = tempfile.NamedTemporaryFile(
                     prefix="qzone_daily_", suffix=".jpg", delete=False
                 )
@@ -886,6 +1012,11 @@ def fetch_daily_image(record_history: bool = True) -> Path | None:
                 tmp.close()
                 path = Path(tmp.name)
 
+                # 12-16 自检：必应池子小会复用旧图，用历史比对判 duplicate，供 22:30 自检抓重复。
+                # 必须在 append 之前判定，否则会把刚写入的自己算成重复。
+                _LAST_IMAGE_CHOICE.update({
+                    "key": key, "duplicate": key in {r["key"] for r in history}, "source": "bing"
+                })
                 if record_history:
                     history.append({"key": key, "date": today.strftime("%Y-%m-%d")})
                     save_image_history(history)
@@ -904,6 +1035,115 @@ def fetch_daily_image(record_history: bool = True) -> Path | None:
         return None
 
 
+def fetch_picsum_image(record_history: bool = True) -> Path | None:
+    """A1 主图源：picsum 大池按数字 id 永久去重，一页全用过自动翻下一页换池。
+
+    - 历史里出现过的 id（picsum:<id>）永久排除，不再复用（根治必应 15 张死池重复）。
+    - 每页 100 张随机洗牌后挑一张没用过的；整页都用过才翻下一页，最多 PICSUM_MAX_PAGES 页。
+    - 旧的必应 OHR key 与 picsum 前缀天然隔离，不会误判重复。
+    - 下载失败重试，单张失败换下一张；全部翻完仍失败返回 None 交给必应降级。
+    - record_history=False（演练）不写历史、不消耗候选。
+    """
+    headers = {"User-Agent": "Mozilla/5.0"}
+    history = load_image_history()
+    used_keys = {r["key"] for r in history}
+    today = datetime.now()
+    last_exc = None
+    seen_pages = 0
+    try:
+        for page in range(1, PICSUM_MAX_PAGES + 1):
+            last_api_exc = None
+            items = []
+            for attempt in range(1, IMAGE_FETCH_RETRIES + 1):
+                try:
+                    req = urllib.request.Request(PICSUM_API.format(page=page), headers=headers)
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        items = json.loads(resp.read().decode("utf-8"))
+                    if not isinstance(items, list) or not items:
+                        raise RuntimeError(f"第 {page} 页返回空列表")
+                    last_api_exc = None
+                    break
+                except Exception as exc:
+                    last_api_exc = exc
+                    log.warning("picsum 列表拉取失败（页 %d，第 %d/%d 次）: %s", page, attempt, IMAGE_FETCH_RETRIES, exc)
+                    if attempt < IMAGE_FETCH_RETRIES:
+                        time.sleep(IMAGE_FETCH_RETRY_DELAY * attempt)
+            if last_api_exc is not None or not items:
+                last_exc = last_api_exc or RuntimeError("picsum 列表为空")
+                continue
+            seen_pages += 1
+            # 只保留没用过的 id；按 id 生成稳定 key，和旧的必应 key 隔离
+            fresh = []
+            for im in items:
+                pid = str(im.get("id", ""))
+                if not pid:
+                    continue
+                key = f"{PICSUM_KEY_PREFIX}{pid}"
+                if key not in used_keys:
+                    fresh.append((key, im))
+            log.info("picsum 第 %d 页：候选 %d 张，未用过 %d 张", page, len(items), len(fresh))
+            if not fresh:
+                log.info("picsum 第 %d 页全部用过，自动翻下一页换池", page)
+                continue
+            random.shuffle(fresh)
+            for key, im in fresh:
+                url = PICSUM_IMAGE.format(pid=im["id"])
+                try:
+                    blob = b""
+                    for dl_attempt in range(1, IMAGE_FETCH_RETRIES + 1):
+                        try:
+                            with urllib.request.urlopen(
+                                urllib.request.Request(url, headers=headers), timeout=30
+                            ) as resp:
+                                blob = resp.read()
+                            if len(blob) >= 10000:
+                                break
+                            raise RuntimeError(f"图片过小: {len(blob)} bytes")
+                        except Exception as dl_exc:
+                            last_exc = dl_exc
+                            log.warning("picsum 下载失败（第 %d/%d 次）: %s", dl_attempt, IMAGE_FETCH_RETRIES, dl_exc)
+                            if dl_attempt < IMAGE_FETCH_RETRIES:
+                                time.sleep(IMAGE_FETCH_RETRY_DELAY * dl_attempt)
+                    if len(blob) < 10000:
+                        raise last_exc or RuntimeError("图片下载后仍过小")
+                    tmp = tempfile.NamedTemporaryFile(prefix="qzone_daily_", suffix=".jpg", delete=False)
+                    tmp.write(blob)
+                    tmp.close()
+                    path = Path(tmp.name)
+                    if record_history:
+                        history.append({"key": key, "date": today.strftime("%Y-%m-%d")})
+                        save_image_history(history)
+                    _LAST_IMAGE_CHOICE.update({
+                        "key": key, "duplicate": key in used_keys, "source": "picsum"
+                    })
+                    log.info(
+                        "已下载每日图片: %s (%d bytes)，来源 picsum id=%s，标识: %s%s（历史 %d 条）",
+                        path, len(blob), im.get("id"), key,
+                        "" if record_history else "（演练未记历史）", len(history),
+                    )
+                    return path
+                except Exception as exc:
+                    last_exc = exc
+                    log.warning("picsum 该图下载失败，换下一张: %s", exc)
+        raise last_exc or RuntimeError(f"picsum 翻了 {seen_pages} 页仍无可用图")
+    except Exception as exc:
+        log.warning("picsum 图源失败: %s", exc)
+        return None
+
+
+def fetch_daily_image(record_history: bool = True) -> Path | None:
+    """统一取图入口：picsum 大池优先，整体失败才降级必应；都失败返回 None 走纯文字。"""
+    path = fetch_picsum_image(record_history)
+    if path is not None:
+        return path
+    log.warning("picsum 未取到图，降级必应归档")
+    path = fetch_bing_image(record_history)
+    if path is not None:
+        # 降级到必应时补记来源，供自检识别（必应池子小，duplicate 由历史比对）
+        _LAST_IMAGE_CHOICE.update({"source": "bing"})
+    return path
+
+
 def fill_editor(page, editor, content: str = CONTENT) -> None:
     """先清空残留草稿，再输入文案，避免多次运行累积重复文字。"""
     editor.click()
@@ -913,17 +1153,26 @@ def fill_editor(page, editor, content: str = CONTENT) -> None:
 
 
 def attach_image(page, image_path: Path) -> bool:
-    """把临时图片上传到说说编辑框；主页/iframe 两种模式都尝试。"""
+    """把临时图片上传到说说编辑框；主页/iframe 两种模式都尝试。
+
+    等待必须用 8000ms：QQ 空间上传控件是异步加载的，实测短等待（1500/4000）
+    会在控件出现前就超时，导致图片没传上、降级纯文字（09:07 和 12-15 10:08
+    两次演练翻车）。成功范围会在 editor/old_frame 之间摇摆，"记住上次范围"只
+    用来排序优先试探，绝不缩短等待。"""
     scope = _editor_scope(page)
-    frames = [scope, page]
+    candidates = [("editor", scope), ("main", page)]
     if _EDITOR_SCOPE.get("mode") != "frame" and page.locator("#app_canvas_frame").count() > 0:
-        frames.append(page.frame_locator("#app_canvas_frame"))
-    for current in frames:
+        candidates.append(("old_frame", page.frame_locator("#app_canvas_frame")))
+    preferred = _UPLOAD_SCOPE.get("key")
+    if preferred:
+        candidates.sort(key=lambda x: x[0] != preferred)  # 上次成功的排最前（等待不缩短）
+
+    for key, current in candidates:
         try:
             uploader = current.locator(IMAGE_UPLOAD_SELECTOR).first
             uploader.wait_for(state="attached", timeout=8000)
             uploader.set_input_files(str(image_path), timeout=20000)
-            log.info("图片已提交上传，等待 QQ 服务器返回")
+            log.info("图片已提交上传（范围=%s），等待 QQ 服务器返回", key)
             page.wait_for_timeout(1500)
             preview = current.locator(".img-item, .img-item-box, [class*='img-item']")
             try:
@@ -932,12 +1181,14 @@ def attach_image(page, image_path: Path) -> bool:
                 pass
             count = preview.count()
             if count > 0:
+                save_upload_scope(key)  # 记住成功的范围（落盘，跨进程生效）
                 log.info("图片上传成功，编辑器中已有 %d 张图", count)
                 return True
+            save_upload_scope(key)
             log.warning("图片已提交但未发现预览项，按上传成功处理")
             return True
         except Exception as exc:
-            log.warning("图片上传尝试失败（换下一个范围）: %s", exc)
+            log.warning("图片上传尝试失败（范围=%s，换下一个）: %s", key, exc)
             continue
     log.warning("所有范围都未能上传图片，本次改为纯文字发布")
     return False
@@ -972,10 +1223,15 @@ def relocate_editor(page):
         furl = fr.url or ""
         if fr.name == "app_canvas_frame" or "mood_v6" in furl or "/mood/" in furl or "app=mood" in furl:
             scopes.append(fr)
+    # 顺序很关键：带图实测可靠的 c_tx2 结构选择器排第一；纯文字（配图失败降级）
+    # 时 DOM 不重建、仍是 c_tx3，才回退到 #qz_poster_editor_v4_container。
+    # 该 id 必须加 [contenteditable=true] 限定，确保选中的是真输入框而非外层容器——
+    # 12-14 23:07 纯文字降级就栽在这里：文案补进了容器，发表时提交的是空内容。
     selectors = [
         'div.textinput.textarea[contenteditable="true"]',
-        '#qz_poster_editor_v4_container',
+        '#qz_poster_editor_v4_container[contenteditable="true"]',
         '[id*="qz_poster_editor"][contenteditable="true"]',
+        'div.textarea.c_tx3[contenteditable="true"]',
         'div.textarea[contenteditable="true"]',
     ]
     for sc in scopes:
@@ -1000,18 +1256,31 @@ def ensure_text(page, content: str = CONTENT):
     if content in txt:
         log.info("发表前文案校验通过: %s", txt[:40])
         return editor
-    try:
-        editor.click(timeout=6000)
-        if txt:  # 有残留文字才清空；空框不清，防止 Control+A 选中配图后一起删除
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
-        page.keyboard.insert_text(content)
-        page.wait_for_timeout(400)
-        log.info("发表前补填文案: %s（原内容=%r）", content, txt[:40])
-    except Exception as exc:
-        log.warning("补填文案失败: %s", exc)
-        return None
-    return editor
+    # 填入 + 回读校验（最多 2 轮）：12-14 23:07 纯文字降级时文案补进了外层容器，
+    # 编辑器实际是空的，点发表提交了空内容 → 说说没发出去却判成功。现在填完必须
+    # 回读确认文案真的进了可编辑框，读不到就重定位换候选再填一次。
+    for attempt in range(1, 3):
+        try:
+            editor.click(timeout=6000)
+            if txt:  # 有残留文字才清空；空框不清，防止 Control+A 选中配图后一起删除
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+            page.keyboard.insert_text(content)
+            page.wait_for_timeout(500)
+            txt = editor_text(page, editor)
+            if content in txt:
+                log.info("发表前补填文案并回读确认（第 %d 次）: %s", attempt, txt[:40])
+                return editor
+            log.warning("第 %d 次补填后回读未发现文案（读到=%r），重新定位编辑器", attempt, txt[:40])
+            editor = relocate_editor(page)
+            if editor is None:
+                return None
+            txt = editor_text(page, editor)
+        except Exception as exc:
+            log.warning("补填文案失败（第 %d 次）: %s", attempt, exc)
+            return None
+    log.warning("两轮补填后回读仍无文案，放弃填入")
+    return None
 
 
 @single_instance
@@ -1108,13 +1377,25 @@ def dry_run(with_image: bool = False) -> None:
             except Exception as exc:
                 log.warning("删除临时图片失败: %s", exc)
     log.info("======== 发布演练结束 ========")
+    # 12-16 自检结构化输出：供 main.js 22:30 定时自检解析，判定配图是否重复/是否取到图。
+    # 格式固定为单行 KEY=VALUE，便于 stdout 正则提取；正常演练的用户也可忽略。
+    choice = _LAST_IMAGE_CHOICE
+    if with_image:
+        print(f"SELFCHECK_IMAGE_KEY={choice.get('key') or ''}")
+        print(f"SELFCHECK_IMAGE_SOURCE={choice.get('source') or ''}")
+        print(f"SELFCHECK_DUPLICATE={'1' if choice.get('duplicate') else '0'}")
+        print(f"SELFCHECK_HAS_IMAGE={'1' if image_path is not None else '0'}")
+    else:
+        print("SELFCHECK_HAS_IMAGE=0")
     if not passed:
         raise SystemExit(1)
 
 
 @single_instance
 def post(with_image: bool = True) -> None:
+    # 三态：ok=真成功、pending=待确认、都没中=明确失败。
     ok = False
+    pending = False
     log.info("======== 开始发布（配图=%s）========", with_image)
     image_path = fetch_daily_image() if with_image else None
     try:
@@ -1135,7 +1416,23 @@ def post(with_image: bool = True) -> None:
                     raise RuntimeError("未找到说说输入框，已保存截图 logs/qzone_error.png")
 
                 before_count = _feed_count(page, CONTENT)
-                editor.wait_for(state="visible", timeout=10000)
+                # 12-15 23:53 定时失败根因：QQ 空间编辑器异步加载会重建 DOM，
+                # find_editor 拿到的 locator 在随后 wait_for 期间失效（刚确认可见，
+                # 新 DOM 替换旧节点后 wait_for visible 一直超时）。改成"等待+重新定位"
+                # 短重试，拿到真正稳定的可见编辑器再走；最多 3 轮避免无限等待。
+                # 注意：这里只等编辑器可见，与配图上传的 8000ms 硬等待无关，别动那个。
+                for _v in range(3):
+                    try:
+                        editor.wait_for(state="visible", timeout=4000)
+                        break
+                    except Exception:
+                        log.warning("编辑器可见性等待超时（第 %d 轮），重新定位后再试", _v + 1)
+                        if _v == 2:
+                            raise
+                        page.wait_for_timeout(1500)
+                        editor = find_editor(page)
+                        if editor is None:
+                            raise RuntimeError("编辑器重建后无法重新定位，已中止以免发出空说说")
                 # 顺序关键：先配图再填字。配图上传完成后 QQ 空间会重建编辑器 DOM，
                 # 先填的文字会随旧输入框一起消失（12-14 实测确认，就是"只有图没字"的根因）。
                 if image_path is not None:
@@ -1148,29 +1445,72 @@ def post(with_image: bool = True) -> None:
                 editor = ensure_text(page)
                 if editor is None:
                     raise RuntimeError("配图后未找到可见输入框，无法填入文案")
-                log.info("已填入文案: %s", CONTENT)
+                # 发表前回读校验：必须确认文案真的在可见编辑器里，避免「填错框/被冲掉」仍点发表。
+                visible_text = editor_text(page, editor)
+                if CONTENT not in visible_text:
+                    log.warning("发表前回读未发现文案（读到=%r），再补填一次", visible_text[:40])
+                    editor = ensure_text(page)
+                    visible_text = editor_text(page, editor) if editor is not None else ""
+                    if CONTENT not in visible_text:
+                        raise RuntimeError("发表前校验失败：可见输入框里没有文案，已中止以免发出空说说")
+                log.info("已填入文案并回读确认: %s", CONTENT)
 
                 if not click_publish(page):
                     raise RuntimeError("未找到发表按钮且快捷键无效")
+                log.info("已点击发表按钮，开始核验发布结果")
 
-                # 发表按钮点击成功即视为发布成功。动态检测只写日志作参考，
-                # 不参与成功判定：QQ 空间动态刷新常慢于轮询窗口，
-                # 旧逻辑因此把已发出的说说误判为失败（退出码 1）。
-                ok = True
-                log.info("已点击发表按钮，发布动作执行成功")
+                # 无论成败都留一张发表后截图，便于事后追溯点击后页面到底显示了什么。
+                _save_post_shot(page, "clicked")
 
-                after_count = before_count
-                deadline = time.time() + 20
+                # 三态判定（12-14 假成功事故修复 + 12-15 误报待确认修复）：
+                #   0 真成功 = 重新加载动态后确实多出一条文案；
+                #   2 待确认 = 刷新后窗口内仍没看到新说说、也没有明确报错；
+                #   1 明确失败 = 抛异常 / 页面出现明确错误。
+                # 关键修复：QQ 空间点完发表后，当前页面的动态列表不会主动插入新说说，
+                # 原地数 _feed_count 永远数不到（23:45 那次真发出了却判待确认）。必须
+                # 主动重新进入个人空间让动态列表重新渲染，再数。
+                # 待确认绝不自动重发，避免重复说说；也绝不报「成功」，避免假成功+误关机。
+                page.wait_for_timeout(2000)
+                refreshed = False
+                try:
+                    # 必须显式 reload：ensure_home() 见 URL 还在个人空间会直接返回、
+                    # 不真正刷新，动态列表仍是发表前的旧 DOM，等于没刷新。
+                    page.reload(wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(3000)
+                    if ensure_home(page):
+                        refreshed = True
+                        log.info("核验前已显式 reload 个人空间，动态列表重新渲染")
+                    else:
+                        log.warning("核验前 reload 后未确认在个人空间，就在当前页面核验")
+                except Exception as exc:
+                    log.warning("核验前刷新异常（继续当前页面核验）: %s", exc)
+
+                after_count = _feed_count(page, CONTENT)
+                deadline = time.time() + POST_VERIFY_SECONDS
                 while time.time() < deadline:
-                    page.wait_for_timeout(2000)
-                    after_count = _feed_count(page, CONTENT)
                     if after_count > before_count:
                         break
+                    page.wait_for_timeout(2000)
+                    # 周期内多次触发动态加载：滚动到底部 + 偶尔重载，覆盖「首页缓存旧列表」。
+                    try:
+                        page.mouse.wheel(0, 4000)
+                    except Exception:
+                        pass
+                    after_count = _feed_count(page, CONTENT)
                 if after_count > before_count:
-                    log.info("动态已刷新，文案数量由 %d 增至 %d", before_count, after_count)
+                    ok = True
+                    log.info(
+                        "核验为真成功：动态文案数量由 %d 增至 %d（刷新=%s）",
+                        before_count, after_count, refreshed,
+                    )
+                    print("发布成功")
                 else:
-                    log.info("20 秒内动态未刷新（QQ 空间可能延迟），不影响发布成功判定")
-                print("发布成功")
+                    pending = True
+                    log.warning(
+                        "%d 秒内未检测到新说说，也没有明确报错，判定为待确认（不重发、不报成功，刷新=%s）",
+                        POST_VERIFY_SECONDS, refreshed,
+                    )
+                    print("发布待确认")
 
             except Exception as exc:
                 log.exception("发布失败: %s", exc)
@@ -1196,9 +1536,14 @@ def post(with_image: bool = True) -> None:
             except Exception as exc:
                 log.warning("删除临时图片失败: %s", exc)
 
-    log.info("======== 结束 ========")
-    if not ok:
-        raise SystemExit(1)
+    log.info("======== 结束（成功=%s，待确认=%s）========", ok, pending)
+    # 退出码三态约定，调用方（qzone.js / qzone_fallback.py）据此区分：
+    #   0 = 真成功（动态已确认）  2 = 待确认（点了发表但没看到新说说）  1 = 明确失败
+    if ok:
+        return
+    if pending:
+        raise SystemExit(2)
+    raise SystemExit(1)
 
 
 def post_random_delay(min_minutes: int = 1, max_minutes: int = 59, with_image: bool = True) -> None:
@@ -1313,6 +1658,8 @@ def main() -> None:
     parser.add_argument("--no-image", action="store_true", help="本次不配图，仅发文字")
     args = parser.parse_args()
 
+    # 进程启动时读入上次成功的上传范围；每个命令都是新进程，这里统一读一次。
+    load_upload_scope()
     with_image = not args.no_image
     if args.login:
         login_once()

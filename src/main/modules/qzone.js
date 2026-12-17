@@ -667,15 +667,21 @@ function runCommand(settings, args, timeoutMs, label) {
     child.on('close', (code) => {
       clearTimeout(timer);
       const ok = code === 0;
+      // 三态退出码（脚本 qzone_poster.py post()）：0 真成功 / 2 待确认 / 1 明确失败。
+      // 待确认 = 点了发表但没在空间核实到新说说：不写 marker、不报成功、不自动关机、不重发。
+      const pending = code === 2;
       const out = stdout.trim();
       const err = stderr.trim();
       logger[ok ? 'info' : 'warn'](`${label} 退出码 ${code}`, out, err);
       finish({
         ok,
+        pending,
         code,
         stdout: out,
         stderr: err,
-        reason: ok ? '' : `退出码 ${code}${err ? '：' + err.slice(0, 200) : out ? '：' + out.slice(0, 200) : ''}`
+        reason: ok ? '' : pending
+          ? '已触发发送，但未能在空间核实到新说说，请打开 QQ 空间确认是否发表成功'
+          : `退出码 ${code}${err ? '：' + err.slice(0, 200) : out ? '：' + out.slice(0, 200) : ''}`
       });
     });
   });

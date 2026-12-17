@@ -46,6 +46,11 @@ app.commandLine.appendSwitch('disable-software-rasterizer');
 app.commandLine.appendSwitch('no-sandbox');
 
 const scheduler = new Scheduler(() => runTask(false), (...args) => logger.info('[调度器]', ...args), nextRunTarget);
+// 12-16 每日自检：每天 22:30 演练发说说流程（不点发表），失败/配图重复时 QQ 通知。
+// 独立调度器，22:30 与正式发送窗口（23:00+随机）错开；共用 profile 时靠单实例锁串行。
+const SELF_CHECK_TIME = '22:30';
+const selfCheckScheduler = new Scheduler(() => runSelfCheck(), (...args) => logger.info('[自检调度]', ...args));
+let selfCheckBusy = false;
 
 // 早睡说说：启动时先摇出当天精确执行时间，面板据此显示，调度器也按这个时间触发。
 const SCHEDULE_KEYS = ['enabled', 'time', 'randomDelay', 'delayMin', 'delayMax'];
@@ -673,6 +678,62 @@ async function pushToQQBot(title, body) {
   return r;
 }
 
+// 12-16 每日自检：22:30 自动演练发说说完整流程（不点发表），
+// 从 stdout 的 SELFCHECK_* 标记判定「流程是否异常 / 配图是否重复」。
+// 只有异常或重复才通知（QQ 机器人 + 消息中心）；一切正常则静默，不打扰。
+function parseSelfCheck(stdout = '') {
+  const pick = (key) => {
+    const m = stdout.match(new RegExp(`^${key}=(.+)$`, 'm'));
+    return m ? m[1].trim() : '';
+  };
+  return {
+    key: pick('SELFCHECK_IMAGE_KEY'),
+    source: pick('SELFCHECK_IMAGE_SOURCE'),
+    duplicate: pick('SELFCHECK_DUPLICATE') === '1',
+    hasImage: pick('SELFCHECK_HAS_IMAGE') === '1'
+  };
+}
+
+async function runSelfCheck() {
+  const settings = store.load();
+  if (!settings.selfCheckEnabled) {
+    logger.info('[自检] 开关已关闭，跳过');
+    return { ok: true, skipped: true };
+  }
+  // 与正式发送/兜底共用 profile 与单实例锁：正在发说说时跳过本次自检，避免抢锁抢 profile。
+  if (selfCheckBusy) {
+    logger.warn('[自检] 上一次自检尚未结束，跳过本次');
+    return { ok: false, reason: '上一次自检未结束' };
+  }
+  selfCheckBusy = true;
+  const at = new Date().toLocaleString('zh-CN', { hour12: false });
+  try {
+    logger.info('[自检] 开始每日演练（不点发表）');
+    const result = await qzone.test(settings);
+    const mark = parseSelfCheck(result && result.stdout);
+    const problems = [];
+    if (!result || !result.ok) problems.push(`流程失败：${(result && result.reason) || '未知原因'}`);
+    if (settings.withImage) {
+      if (!mark.hasImage) problems.push('未取到配图（可能图源不可用）');
+      else if (mark.duplicate) problems.push(`配图重复：标识 ${mark.key || '(未知)'} 已用过`);
+    }
+    if (problems.length === 0) {
+      logger.info(`[自检] 正常（配图标识 ${mark.key || '无'}，来源 ${mark.source || '无'}）`);
+      return { ok: true, at, mark };
+    }
+    const title = '早睡说说自检异常';
+    const body = `${at}\n${problems.join('\n')}`;
+    logger.warn('[自检] 异常:', body);
+    pushNotice({ type: 'qzone', title, body });
+    if (settings.qqBotPush) {
+      pushToQQBot(title, body).catch((e) => logger.warn('[自检] QQ 通知异常:', e.message));
+    }
+    return { ok: false, at, mark, problems };
+  } finally {
+    selfCheckBusy = false;
+  }
+}
+
 async function runTask(manual) {
   const settings = store.load();
   if (!manual && !settings.enabled) {
@@ -690,9 +751,11 @@ async function runTask(manual) {
   lastResult = { ...result, at: new Date().toLocaleString('zh-CN', { hour12: false }), manual: !!manual };
   if (win) win.webContents.send('task:result', lastResult);
   {
-    const title = result.ok ? '说说已发送' : '说说发送失败';
+    // 三态：真成功 / 待确认（点了发表但没核实到新说说）/ 明确失败。
+    // 待确认绝不能报「已发送」，否则又是一次假成功——必须明确提示去空间核对。
+    const title = result.ok ? '说说已发送' : result.pending ? '说说发送待确认' : '说说发送失败';
     const body = result.ok ? settings.message : (result.reason || '未知原因');
-    // 消息中心只记失败：成功结果用户能从桌面通知/QQ 推送/面板「上次结果」看到，不再亮铃铛角标
+    // 消息中心只记非成功：成功结果用户能从桌面通知/QQ 推送/面板「上次结果」看到，不再亮铃铛角标
     if (!result.ok) pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
     if (settings.notifyOnSend) new Notification({ title, body }).show();
     // QQ 机器人推送：只转发发说说结果，失败不影响主流程
@@ -700,8 +763,9 @@ async function runTask(manual) {
       pushToQQBot(title, body).catch((e) => logger.warn('[QQ机器人] 推送异常:', e.message));
     }
   }
-  // 发送成功后关机：失败一律不关机；开关开启则立即启动 60 秒倒计时，无人操作自动关机。
-  // 只有人为点「不关机」才取消。手动与定时都走同一套倒计时窗口。
+  // 只有「真成功」才关机：待确认与明确失败一律不关机。
+  // 待确认时空间可能已发出也可能没发出，绝不能自作主张关机，留给用户核实。
+  // 只有人为点「不关机」才取消倒计时。手动与定时都走同一套倒计时窗口。
   if (result.ok && settings.shutdownAfterSend) {
     scheduleShutdownAfterSend(manual ? '手动说说发送成功' : '定时说说发送成功');
   }
@@ -1107,6 +1171,8 @@ function applySettings(settings) {
   broadcastTheme(resolveTheme(saved.settings));
   if (saved.settings.enabled && saved.settings.nextRunAt) scheduler.start(new Date(saved.settings.nextRunAt));
   else scheduler.stop();
+  if (saved.settings.selfCheckEnabled) selfCheckScheduler.start(SELF_CHECK_TIME);
+  else selfCheckScheduler.stop();
   applyAutoStart(saved.settings.autoStart);
   setupSoftwareWatch(saved.settings.softwareWatch || 'off');
   // 同步 Windows 兜底计划任务：时间/开关跟随客户端设置
@@ -1133,6 +1199,7 @@ app.whenReady().then(() => {
   startThemeTimer();
   applyShortcuts(settings);
   if (settings.enabled && settings.nextRunAt) scheduler.start(new Date(settings.nextRunAt));
+  if (settings.selfCheckEnabled) selfCheckScheduler.start(SELF_CHECK_TIME);
   applyAutoStart(settings.autoStart);
   setupSoftwareWatch(settings.softwareWatch || 'off');
   // 新设备安装后首次启动即注册兜底任务，之后每次启动同步最新设置
@@ -1424,7 +1491,17 @@ ipcMain.handle('qqbot:clear', () => {
 });
 ipcMain.handle('task:run-now', () => runTask(true));
 ipcMain.handle('task:login', () => qzone.login(store.load()));
-ipcMain.handle('task:test', () => qzone.test(store.load()));
+ipcMain.handle('task:test', async () => {
+  const result = await qzone.test(store.load());
+  // 12-15：立即测试的结果也写进消息中心（不弹桌面通知、不推 QQ 机器人——
+  // 那是正式发送结果用的）。测试完关掉面板也能在铃铛里看到流程是否正常。
+  const title = result && result.ok ? '立即测试完成：流程正常' : '立即测试未通过';
+  const detail = (result && (result.reason || result.stdout || result.stderr) || '无输出').trim();
+  const body = detail.length > 200 ? detail.slice(0, 200) + '…' : detail;
+  // 纯信息通知：不带 action，点开只标记已读，不跳转、不拉起主窗盖住用户。
+  pushNotice({ type: 'qzone', title, body });
+  return result;
+});
 ipcMain.handle('task:last', () => lastResult);
 ipcMain.handle('env:check', () => qzone.checkEnvironment(store.load()));
 ipcMain.handle('env:install', () => qzone.installDependencies(store.load(), (progress) => {
