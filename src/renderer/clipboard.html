@@ -138,6 +138,40 @@
     .card.type-text { border-left-color: #4f8cff; }
     .card.type-image { border-left-color: var(--green); }
     .card.type-files { border-left-color: var(--orange); }
+    .card.type-phrase { border-left-color: #9b6bff; }
+    .phrase-pin { color: var(--orange); font-size: 11px; margin-left: 2px; }
+    .phrase-name { font-size: 12.5px; color: var(--text); font-weight: 600; line-height: 1.5; word-break: break-all; }
+    .phrase-name.unnamed { color: var(--muted); font-weight: 400; font-style: italic; }
+    .phrase-uses { font-size: 10px; color: var(--muted); margin-top: 3px; }
+    .card-foot .act.pin.on { border-color: var(--orange); color: var(--orange); background: var(--orange-soft); }
+    .card-foot .act:disabled { opacity: .35; cursor: default; border-color: var(--border); color: var(--muted); background: transparent; }
+    .card-foot .act:disabled:hover { border-color: var(--border); color: var(--muted); background: transparent; }
+
+    /* 常用语新增/编辑内联表单 */
+    .phrase-form {
+      background: var(--card); border: 1px solid var(--accent); border-radius: 9px;
+      padding: 10px; margin-bottom: 10px; box-shadow: var(--shadow); animation: fade-in .18s ease-out;
+    }
+    .phrase-form label { display: block; font-size: 10.5px; color: var(--muted); margin: 0 0 4px 2px; }
+    .phrase-form input, .phrase-form textarea {
+      width: 100%; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
+      color: var(--text); font-size: 12.5px; padding: 7px 9px; margin-bottom: 8px; resize: vertical;
+    }
+    .phrase-form input:focus, .phrase-form textarea:focus { border-color: var(--accent); }
+    .phrase-form textarea { min-height: 64px; line-height: 1.5; }
+    .phrase-form .form-foot { display: flex; gap: 6px; justify-content: flex-end; }
+    .phrase-form .btn { border: 1px solid var(--border); background: var(--card); color: var(--text-2); border-radius: 6px; padding: 5px 12px; font-size: 11.5px; }
+    .phrase-form .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .phrase-form .btn:hover { opacity: .88; }
+
+    /* 常用语工具条：排序模式 + 新增 */
+    .phrase-toolbar { display: none; align-items: center; gap: 6px; padding: 7px 10px; background: var(--card); border-bottom: 1px solid var(--border); }
+    .phrase-toolbar.show { display: flex; }
+    .sort-switch { display: flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+    .sort-switch button { border: 0; background: transparent; color: var(--text-2); font-size: 10.5px; padding: 4px 9px; }
+    .sort-switch button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .add-phrase { margin-left: auto; border: 0; background: var(--accent); color: #fff; border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 600; }
+    .add-phrase:hover { opacity: .88; }
     .card:hover { border-color: var(--accent); box-shadow: var(--shadow-hover); transform: translateY(-1px); }
     .card-head { display: flex; align-items: center; gap: 6px; padding: 9px 10px 0; }
     .kind { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); font-weight: 600; }
@@ -237,7 +271,18 @@
     <button class="tab" data-kind="text">文字 <span class="num" id="n-text">0</span></button>
     <button class="tab" data-kind="image">图片 <span class="num" id="n-image">0</span></button>
     <button class="tab" data-kind="files">文件 <span class="num" id="n-files">0</span></button>
+    <button class="tab" data-kind="phrase">常用语 <span class="num" id="n-phrase">0</span></button>
   </nav>
+
+  <div class="phrase-toolbar" id="phrase-toolbar">
+    <div class="sort-switch" id="sort-switch">
+      <button data-mode="manual" class="active" title="按置顶 + 手动顺序">手动</button>
+      <button data-mode="uses" title="置顶优先，其余按使用次数">按次数</button>
+    </div>
+    <button class="add-phrase" id="add-phrase">+ 新增</button>
+  </div>
+
+  <div id="phrase-form-slot"></div>
 
   <main class="list" id="list"></main>
 
@@ -257,6 +302,9 @@
     'use strict';
     const $ = (id) => document.getElementById(id);
     let items = [];
+    let phrases = [];
+    let sortMode = 'manual';
+    let phraseFormId = null; // null=未打开，'new'=新增，其它=编辑中的 id
     let kind = 'all';
     let keyword = '';
     let toastTimer = null;
@@ -306,6 +354,7 @@
       for (const k of ['text', 'image', 'files']) {
         $('n-' + k).textContent = items.filter((i) => i.type === k).length;
       }
+      $('n-phrase').textContent = phrases.length;
       $('count').textContent = items.length + ' 条';
     }
 
@@ -355,7 +404,8 @@
           '<button class="act del" data-act="remove">删除</button>';
       } else {
         body = '<div class="body"><div class="preview">' + escapeHtml(it.text || '') + '</div></div>';
-        foot = '<button class="act" data-act="copy-text">粘贴</button><span class="foot-spacer"></span>' +
+        foot = '<button class="act" data-act="copy-text">粘贴</button>' +
+          '<button class="act" data-act="save-phrase">存为常用语</button><span class="foot-spacer"></span>' +
           '<button class="act del" data-act="remove">删除</button>';
       }
       return '<article class="card type-' + cls + '" data-index="' + index + '" data-at="' + Number(it.at || 0) + '" title="点击直接粘贴到当前输入框">' +
@@ -363,8 +413,60 @@
         body + '<div class="card-foot">' + foot + '</div></article>';
     }
 
+    function phraseCardHtml(p, index) {
+      const named = !!p.name;
+      const nameHtml = named
+        ? '<span class="phrase-name">' + escapeHtml(p.name) + '</span>'
+        : '<span class="phrase-name unnamed" title="未命名，点编辑可添加名称">未命名</span>';
+      const pinHtml = p.pinned ? '<span class="phrase-pin" title="已置顶">★</span>' : '';
+      const uses = Number(p.uses) || 0;
+      const prev = phrases[index - 1];
+      const next = phrases[index + 1];
+      const canUp = !!prev && prev.pinned === p.pinned;
+      const canDown = !!next && next.pinned === p.pinned;
+      return '<article class="card type-phrase" data-pindex="' + index + '" data-pid="' + escapeHtml(p.id) + '" title="点击直接粘贴到当前输入框">' +
+        '<div class="card-head"><span class="kind"><i></i>常用语</span>' + pinHtml + '<span class="time">' + escapeHtml(timeAgo(p.at)) + '</span></div>' +
+        '<div class="body">' + nameHtml +
+          '<div class="preview">' + escapeHtml(p.text || '') + '</div>' +
+          '<div class="phrase-uses">已使用 ' + uses + ' 次</div></div>' +
+        '<div class="card-foot">' +
+          '<button class="act" data-pact="paste">粘贴</button>' +
+          '<button class="act pin' + (p.pinned ? ' on' : '') + '" data-pact="pin">' + (p.pinned ? '取消置顶' : '置顶') + '</button>' +
+          '<button class="act" data-pact="up" title="上移（同组内）"' + (canUp ? '' : ' disabled') + '>↑</button>' +
+          '<button class="act" data-pact="down" title="下移（同组内）"' + (canDown ? '' : ' disabled') + '>↓</button>' +
+          '<button class="act" data-pact="edit">编辑</button>' +
+          '<span class="foot-spacer"></span>' +
+          '<button class="act del" data-pact="remove">删除</button>' +
+        '</div></article>';
+    }
+
+    function matchPhrase(p) {
+      if (!keyword) return true;
+      return ((p.name || '') + ' ' + (p.text || '')).toLowerCase().includes(keyword);
+    }
+
+    function renderPhrases() {
+      const list = $('list');
+      const shown = phrases.map((p, i) => ({ p, i })).filter((x) => matchPhrase(x.p));
+      list.innerHTML = shown.length
+        ? shown.map((x) => phraseCardHtml(x.p, x.i)).join('')
+        : '<div class="empty"><div class="big">✎</div><div class="t">' +
+          (phrases.length ? '没有匹配的常用语' : '还没有常用语') + '</div>' +
+          '<div class="s">' + (phrases.length ? '换个关键词试试' : '点右上角「+ 新增」，或把历史文字「存为常用语」') + '</div></div>';
+      list.scrollTop = 0;
+      const btn = $('back-to-top');
+      if (btn) btn.classList.remove('show');
+    }
+
     function render() {
       refreshCounts();
+      const isPhrase = kind === 'phrase';
+      $('phrase-toolbar').classList.toggle('show', isPhrase);
+      $('save-hint').textContent = isPhrase ? '点击常用语直接粘贴 · 存本机' : '点击记录直接粘贴 · 仅存本机';
+      $('clear').style.visibility = isPhrase ? 'hidden' : 'visible';
+      $('search').placeholder = isPhrase ? '搜索常用语的名称或内容…' : '搜索文字、文件名或路径…';
+      if (isPhrase) { renderPhrases(); return; }
+
       const list = $('list');
       const scrollTop = list.scrollTop;
       const shown = items.map((it, i) => ({ it, i })).filter((x) => match(x.it));
@@ -439,13 +541,21 @@
 
     async function load() {
       try {
-        const d = await window.box.clipboardList();
+        const [d, pd] = await Promise.all([
+          window.box.clipboardList(),
+          window.box.phraseList()
+        ]);
         const enabled = d.enabled !== false;
         const sorted = (d.items || []).slice().sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
-        const signature = JSON.stringify([enabled, sorted]);
-        if (signature === lastSignature) { updateTimes(); return; }
+        const nextPhrases = pd.items || [];
+        const nextSortMode = pd.sortMode || 'manual';
+        const signature = JSON.stringify([enabled, sorted, nextPhrases, nextSortMode]);
+        if (signature === lastSignature) { if (kind !== 'phrase') updateTimes(); return; }
         lastSignature = signature;
         items = sorted;
+        phrases = nextPhrases;
+        sortMode = nextSortMode;
+        syncSortSwitch();
         renderStatus(enabled);
         render();
       } catch (e) {
@@ -460,10 +570,95 @@
       if (r.elevated) toast('目标为管理员窗口，已复制，请切过去按 Ctrl+V', 3200);
     }
 
+    // ---- 常用语操作 ----
+    function syncSortSwitch() {
+      document.querySelectorAll('#sort-switch button').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mode === sortMode);
+      });
+    }
+
+    function openPhraseForm(id) {
+      phraseFormId = id == null ? 'new' : id;
+      const p = phrases.find((x) => x.id === id);
+      const name = p ? p.name : '';
+      const text = p ? p.text : '';
+      $('phrase-form-slot').innerHTML =
+        '<div class="phrase-form">' +
+          '<label for="pf-name">名称 / 用途（可留空）</label>' +
+          '<input id="pf-name" type="text" maxlength="60" placeholder="如：邮箱、客服话术" value="' + escapeHtml(name) + '">' +
+          '<label for="pf-text">常用语内容</label>' +
+          '<textarea id="pf-text" maxlength="20000" placeholder="输入要保存的常用语内容…">' + escapeHtml(text) + '</textarea>' +
+          '<div class="form-foot">' +
+            '<button class="btn" id="pf-cancel">取消</button>' +
+            '<button class="btn primary" id="pf-save">保存</button>' +
+          '</div>' +
+        '</div>';
+      $('pf-save').addEventListener('click', savePhraseForm);
+      $('pf-cancel').addEventListener('click', closePhraseForm);
+      $('pf-name').focus();
+    }
+
+    function closePhraseForm() {
+      phraseFormId = null;
+      $('phrase-form-slot').innerHTML = '';
+    }
+
+    async function savePhraseForm() {
+      const name = $('pf-name').value.trim();
+      const text = $('pf-text').value.trim();
+      if (!text) { toast('内容不能为空'); $('pf-text').focus(); return; }
+      const isNew = phraseFormId === 'new';
+      const r = isNew
+        ? await window.box.phraseAdd({ name, text })
+        : await window.box.phraseUpdate({ id: phraseFormId, name, text });
+      if (!(r && r.ok)) { toast('保存失败：' + ((r && r.reason) || '未知原因')); return; }
+      closePhraseForm();
+      toast(isNew ? '已添加' : '已更新');
+      await load();
+    }
+
+    async function pastePhrase(p) {
+      const r = await window.box.phrasePaste(p.id);
+      if (!(r && r.ok)) { toast('粘贴失败：' + ((r && r.reason) || '未知原因')); return; }
+      if (r.elevated) toast('目标为管理员窗口，已复制，请切过去按 Ctrl+V', 3200);
+    }
+
+    async function phraseAction(act, p, index) {
+      if (act === 'paste') { await pastePhrase(p); return; }
+      if (act === 'pin') {
+        const r = await window.box.phraseTogglePin(p.id);
+        if (r && r.ok) { toast(r.pinned ? '已置顶' : '已取消置顶'); await load(); }
+        return;
+      }
+      if (act === 'up' || act === 'down') {
+        const r = await window.box.phraseMove({ id: p.id, dir: act === 'up' ? 'up' : 'down' });
+        if (r && r.ok) await load();
+        return;
+      }
+      if (act === 'edit') { openPhraseForm(p.id); return; }
+      if (act === 'remove') {
+        if (!confirm('确定删除这条常用语吗？')) return;
+        const r = await window.box.phraseRemove(p.id);
+        if (r && r.ok) { toast('已删除'); closePhraseForm(); await load(); }
+      }
+    }
+
+    async function saveAsPhrase(it) {
+      const text = String(it.text || '').trim();
+      if (!text) { toast('该记录没有文字内容'); return; }
+      const r = await window.box.phraseAdd({ name: '', text });
+      if (r && r.ok) toast('已存为常用语，可切到「常用语」编辑名称');
+      else toast('保存失败：' + ((r && r.reason) || '未知原因'));
+    }
+
     $('tabs').addEventListener('click', (e) => {
       const btn = e.target.closest('.tab');
       if (!btn) return;
+      closePhraseForm();
       kind = btn.dataset.kind;
+      keyword = '';
+      $('search').value = '';
+      $('clear-search').classList.remove('show');
       document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
       $('list').scrollTop = 0;
       render();
@@ -483,6 +678,17 @@
     });
 
     $('list').addEventListener('click', async (e) => {
+      // 常用语卡片
+      const pcard = e.target.closest('.card.type-phrase');
+      if (pcard) {
+        const p = phrases[Number(pcard.dataset.pindex)];
+        if (!p) return;
+        const pbtn = e.target.closest('[data-pact]');
+        if (!pbtn) { await pastePhrase(p); return; }
+        await phraseAction(pbtn.dataset.pact, p, Number(pcard.dataset.pindex));
+        return;
+      }
+      // 历史卡片
       const card = e.target.closest('.card');
       if (!card) return;
       const it = items[Number(card.dataset.index)];
@@ -491,6 +697,7 @@
       if (!btn) { await pasteItem(it); return; }
       const act = btn.dataset.act;
       if (act === 'copy-text' || act === 'copy-image' || act === 'copy-files') await pasteItem(it);
+      else if (act === 'save-phrase') await saveAsPhrase(it);
       else if (act === 'remove') {
         await window.box.clipboardRemove(Number(card.dataset.index));
         toast('已删除');
@@ -525,6 +732,14 @@
       await window.box.clipboardClear();
       toast('历史已清空');
       await load();
+    });
+
+    $('add-phrase').addEventListener('click', () => openPhraseForm(null));
+    $('sort-switch').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-mode]');
+      if (!btn || btn.dataset.mode === sortMode) return;
+      const r = await window.box.phraseSetSortMode(btn.dataset.mode);
+      if (r && r.ok) { sortMode = r.sortMode; syncSortSwitch(); await load(); }
     });
 
     $('minimize').addEventListener('click', () => window.box.clipboardMinimize());

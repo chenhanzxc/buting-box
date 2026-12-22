@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { app, ipcMain, nativeImage, ClipboardItem } = require('electron');
 const logger = require('./logger');
 const { decodeClipboardPaths, encodeGbk } = require('./win-encoding');
+const { atomicWriteJson, readJsonSafe } = require('./json-store');
 
 const MAX_ITEMS = 100;
 const POLL_MS = 300;
@@ -19,6 +20,9 @@ let timer = null;
 let polling = false;
 let registered = false;
 let data = { enabled: true, items: [] };
+// 常用语：独立于剪贴板历史，不被自动记录、不被「清空历史」清掉。
+// 存 clipboard-phrases.json（data-backup 的 SAFE_EXCLUDE 已排除它，不会进排查包）。
+let phrases = { items: [], sortMode: 'manual' };
 // 由历史面板自己写回剪贴板时，跳过这一条，避免重复进历史
 let suppressKey = '';
 let suppressUntil = 0;
@@ -38,24 +42,21 @@ function imageDir() {
   return path.join(app.getPath('userData'), 'clipboard-images');
 }
 
+function phrasesFile() {
+  return path.join(app.getPath('userData'), 'clipboard-phrases.json');
+}
+
+const CLIP_VERSION = 1;
+
 function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    if (e.code !== 'ENOENT') logger.warn('[剪贴板] 读取文件失败', e.message);
-    return fallback;
-  }
+  // 清洗逻辑（GBK 路径过滤、字段规范化）保留在 load/loadPhrases 里做幂等规范化，
+  // 不搬进 migrate：这套逻辑复杂，写回未规范化的原数据有丢字段风险。
+  // 这里只借 readJsonSafe 的损坏备份 + 补 version 能力。
+  return readJsonSafe(file, fallback, { version: CLIP_VERSION, label: '[剪贴板]' });
 }
 
 function writeJson(file, value) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(value, null, 2), 'utf8');
-    return true;
-  } catch (e) {
-    logger.error('[剪贴板] 写入文件失败', e.message);
-    return false;
-  }
+  return atomicWriteJson(file, { ...value, version: CLIP_VERSION });
 }
 
 function load() {
@@ -86,6 +87,41 @@ function load() {
       return true;
     })
   };
+}
+
+// 常用语：兼容早期无主空文件 []（理解为空列表），以及 { items, sortMode } 结构。
+function loadPhrases() {
+  const saved = readJson(phrasesFile(), { items: [] });
+  const raw = Array.isArray(saved) ? saved : (Array.isArray(saved.items) ? saved.items : []);
+  phrases = {
+    sortMode: (!Array.isArray(saved) && saved.sortMode === 'uses') ? 'uses' : 'manual',
+    items: raw.map((p) => ({
+      id: p.id || String(Date.now()) + Math.random().toString(36).slice(2, 6),
+      name: typeof p.name === 'string' ? p.name : '',
+      text: typeof p.text === 'string' ? p.text : '',
+      pinned: !!p.pinned,
+      uses: Number(p.uses) || 0,
+      at: Number(p.at) || Date.now()
+    })).filter((p) => p.text)
+  };
+}
+
+function savePhrases() {
+  return writeJson(phrasesFile(), { items: phrases.items, sortMode: phrases.sortMode });
+}
+
+// 展示顺序：置顶优先；置顶组内部按手动顺序（数组原有次序），非置顶组按
+// sortMode=uses 时用次数降序、否则保持手动顺序。手动上移/下移只在同一组内交换。
+function sortedPhrases() {
+  const arr = phrases.items.slice();
+  const pinned = arr.filter((p) => p.pinned);
+  const rest = arr.filter((p) => !p.pinned);
+  if (phrases.sortMode === 'uses') rest.sort((a, b) => (b.uses - a.uses) || (b.at - a.at));
+  return pinned.concat(rest);
+}
+
+function newPhraseId() {
+  return Date.now() + '-' + Math.random().toString(36).slice(2, 8);
 }
 
 function isPathLike(s) {
@@ -308,6 +344,19 @@ async function writeById(id) {
   return writeClipboardItem(item);
 }
 
+// 写回常用语文本 + 使用次数 +1。抑制逻辑复用 writeClipboardItem，
+// 保证这条不会被 poll 当成「新复制」重复记进历史。焦点/粘贴由 main.js 处理。
+async function writePhraseById(id) {
+  const item = phrases.items.find((p) => p.id === id);
+  if (!item) return { ok: false, reason: '常用语不存在' };
+  const r = await writeClipboardItem({ type: 'text', text: item.text });
+  if (!r.ok) return r;
+  item.uses = (Number(item.uses) || 0) + 1;
+  savePhrases();
+  notifyChanged();
+  return { ok: true, type: 'text', uses: item.uses };
+}
+
 async function poll() {
   if (!data.enabled || polling) return;
   polling = true;
@@ -450,15 +499,96 @@ function registerIpc() {
     return writeClipboardItem({ type: 'files', files: targets });
   });
 
+  // ---- 常用语 ----
+  ipcMain.handle('phrase:list', () => ({
+    items: sortedPhrases(),
+    sortMode: phrases.sortMode
+  }));
+
+  ipcMain.handle('phrase:add', (_e, payload) => {
+    const text = String((payload && payload.text) || '').trim();
+    if (!text) return { ok: false, reason: '内容不能为空' };
+    if (text.length > MAX_TEXT) return { ok: false, reason: '内容过长（上限 ' + MAX_TEXT + ' 字）' };
+    const item = {
+      id: newPhraseId(),
+      name: String((payload && payload.name) || '').trim(),
+      text,
+      pinned: false,
+      uses: 0,
+      at: Date.now()
+    };
+    phrases.items.unshift(item);
+    savePhrases();
+    notifyChanged();
+    return { ok: true, item };
+  });
+
+  ipcMain.handle('phrase:update', (_e, payload) => {
+    const id = payload && payload.id;
+    const item = phrases.items.find((p) => p.id === id);
+    if (!item) return { ok: false, reason: '常用语不存在' };
+    const text = String((payload.text != null ? payload.text : item.text)).trim();
+    if (!text) return { ok: false, reason: '内容不能为空' };
+    if (text.length > MAX_TEXT) return { ok: false, reason: '内容过长（上限 ' + MAX_TEXT + ' 字）' };
+    if (payload.name != null) item.name = String(payload.name).trim();
+    item.text = text;
+    savePhrases();
+    notifyChanged();
+    return { ok: true, item };
+  });
+
+  ipcMain.handle('phrase:remove', (_e, id) => {
+    const idx = phrases.items.findIndex((p) => p.id === id);
+    if (idx < 0) return { ok: false, reason: '常用语不存在' };
+    phrases.items.splice(idx, 1);
+    savePhrases();
+    notifyChanged();
+    return { ok: true };
+  });
+
+  ipcMain.handle('phrase:toggle-pin', (_e, id) => {
+    const item = phrases.items.find((p) => p.id === id);
+    if (!item) return { ok: false, reason: '常用语不存在' };
+    item.pinned = !item.pinned;
+    savePhrases();
+    notifyChanged();
+    return { ok: true, pinned: item.pinned };
+  });
+
+  // 在同一 pinned 组内上移/下移：对展示序列交换位置后写回数组顺序。
+  ipcMain.handle('phrase:move', (_e, payload) => {
+    const id = payload && payload.id;
+    const dir = payload && payload.dir;
+    const shown = sortedPhrases();
+    const idx = shown.findIndex((p) => p.id === id);
+    if (idx < 0 || (dir !== 'up' && dir !== 'down')) return { ok: false };
+    const to = idx + (dir === 'up' ? -1 : 1);
+    if (to < 0 || to >= shown.length) return { ok: false };
+    if (shown[idx].pinned !== shown[to].pinned) return { ok: false };
+    const tmp = shown[idx]; shown[idx] = shown[to]; shown[to] = tmp;
+    phrases.items = shown;
+    savePhrases();
+    notifyChanged();
+    return { ok: true };
+  });
+
+  ipcMain.handle('phrase:set-sort-mode', (_e, mode) => {
+    phrases.sortMode = mode === 'uses' ? 'uses' : 'manual';
+    savePhrases();
+    notifyChanged();
+    return { ok: true, sortMode: phrases.sortMode };
+  });
+
 }
 
 function start() {
   load();
+  loadPhrases();
   registerIpc();
   if (timer) clearInterval(timer);
   timer = setInterval(poll, POLL_MS);
   if (timer.unref) timer.unref();
-  logger.info('[剪贴板 v5] 历史记录模块已启动（文字/图片/文件，ClipboardItem API）');
+  logger.info('[剪贴板 v6] 历史记录模块已启动（文字/图片/文件 + 常用语，ClipboardItem API）');
 }
 
 function stop() {
@@ -466,4 +596,4 @@ function stop() {
   timer = null;
 }
 
-module.exports = { start, stop, writeById, setOnChanged };
+module.exports = { start, stop, writeById, writePhraseById, setOnChanged };

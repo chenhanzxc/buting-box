@@ -1,4 +1,4 @@
-Add-Type -TypeDefinition @"
+﻿Add-Type -TypeDefinition @"
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -91,7 +91,10 @@ function Get-LoginState {
     return @{ state='unknown'; window=($Windows | Sort-Object { $_.W * $_.H } -Descending | Select-Object -First 1) }
   }
   $login = @($Windows | Where-Object { [Math]::Abs($_.W - 800) -le 20 -and [Math]::Abs($_.H - 600) -le 20 })
-  $main = @($Windows | Where-Object { $_ -notin $login -and $_.W -ge 280 -and $_.H -ge 400 })
+  # QQ 主面板是竖长条（约 320x671，H 明显大于 W）。640x424 这类横宽窗口是
+  # 启动早期/过渡窗口，绝不能当主面板、更不能对它发 WM_CLOSE——会连带退出 QQ 进程
+  # （12-15、12-18 两次「开机后 QQ 消失」都是这个原因）。只认 H > W 的主面板。
+  $main = @($Windows | Where-Object { $_ -notin $login -and $_.H -gt $_.W -and $_.W -ge 280 -and $_.H -ge 400 })
   $mainLive = @($main | Where-Object { Test-IsLive $_ })
   if ($mainLive.Count) {
     $best = $mainLive | Sort-Object { $_.W * $_.H } -Descending | Select-Object -First 1
@@ -144,8 +147,36 @@ function Out-Json($obj) {
 $cmd = if ($args.Count -ge 1) { $args[0] } else { '' }
 
 if ($cmd -eq 'scan') {
+  # nowait：轮询模式（开机后持续检测 QQ 进主面板）用，跳过内部 20 秒等待，
+  # 由调用方按固定间隔反复扫描，避免单次扫描阻塞太久、也避免被 20 秒超时误杀。
+  $noWait = ($args.Count -ge 2 -and $args[1] -eq 'nowait')
   $pids = Get-TargetPids
   $wins = Get-AppWindows -TargetPids $pids
+  # QQ 启动早期会先出现 640x424 过渡窗口，主面板（竖长条）要几秒后才出现。
+  # 开机自启时扫得太早会把过渡窗口当目标；这里在过渡态最多等 20 秒让主面板出现。
+  # 只等 QQ 有进程但没识别出主面板的情况，不影响微信判定。
+  if (-not $noWait) {
+    $qqPids = @($pids.GetEnumerator() | Where-Object { $_.Value -eq 'qq' } | ForEach-Object { $_.Key })
+    if ($qqPids.Count -gt 0) {
+      $qqWins0 = @($wins | Where-Object { $_.Kind -eq 'qq' })
+      $judged0 = Get-LoginState -Kind 'qq' -Windows $qqWins0
+      if ($judged0.state -ne 'logged-in') {
+        for ($i = 0; $i -lt 10; $i++) {
+          Start-Sleep -Seconds 2
+          $wins2 = Get-AppWindows -TargetPids $pids
+          $qqWins2 = @($wins2 | Where-Object { $_.Kind -eq 'qq' })
+          $judged2 = Get-LoginState -Kind 'qq' -Windows $qqWins2
+          if ($judged2.state -eq 'logged-in') {
+            $wins = $wins2
+            break
+          }
+          # 进程已不在，停止等待
+          $alive = @(Get-Process -Id $qqPids -ErrorAction SilentlyContinue)
+          if ($alive.Count -eq 0) { break }
+        }
+      }
+    }
+  }
   $result = @{}
   foreach ($kind in @('weixin','qq')) {
     $kindPids = @($pids.GetEnumerator() | Where-Object { $_.Value -eq $kind } | ForEach-Object { $_.Key })

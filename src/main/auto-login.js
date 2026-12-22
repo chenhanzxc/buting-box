@@ -163,4 +163,64 @@ function notifyUser(opts, payload) {
   }
 }
 
-module.exports = { runOnce };
+// 开机后持续检测 QQ 是否进了主面板（320x671 竖长条），一旦进主面板就模拟点 × 收进托盘。
+// 背景：runOnce 只在开机后扫一次，那一刻 QQ 常停在 800x600 登录窗或 640x424 过渡窗，
+// 只能发「需要登录」通知；之后 QQ 进了主面板却没人再收起，窗口就一直开着。
+// 只在开机自启路径启动，不重复发通知，QQ 已收起 / 进程退出 / 超时都会停止。
+let qqWatchStop = null;
+
+async function watchQQ(opts = {}) {
+  // 已有一轮在跑就不重复启动
+  if (qqWatchStop) {
+    log(opts.logger, 'QQ 持续检测已在运行，跳过');
+    return { ok: true, duplicated: true };
+  }
+  let stopped = false;
+  qqWatchStop = () => { stopped = true; };
+  const intervalMs = 15000;
+  const maxMs = 5 * 60 * 1000;
+  const deadline = Date.now() + maxMs;
+  let ticks = 0;
+  let procGone = false;
+  try {
+    while (!stopped && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, intervalMs));
+      if (stopped) break;
+      ticks++;
+      // nowait：不做脚本内部 20 秒等待，快速拿当前状态
+      const scan = await runScript(['scan', 'nowait']);
+      if (!scan || !scan.ok) {
+        log(opts.logger, 'QQ 持续检测第 ' + ticks + ' 次扫描失败，继续');
+        continue;
+      }
+      const qq = (scan.apps || {}).qq || {};
+      if (!qq.process) {
+        log(opts.logger, 'QQ 持续检测：QQ 进程未运行，停止');
+        procGone = true;
+        break;
+      }
+      if (qq.state === 'logged-in' && qq.window && qq.window.hwnd) {
+        const hwnd = qq.window.hwnd;
+        if (!opts.dryRun) await runScript(['close-to-tray', String(hwnd)]);
+        log(opts.logger, 'QQ 持续检测第 ' + ticks + ' 次：已进主面板，' + (opts.dryRun ? '（试运行，未收起）' : '已模拟点 × 收进托盘'));
+        return { ok: true, minimized: !opts.dryRun, ticks };
+      }
+      // 只有「停在登录窗」才继续等；其他状态（unknown 过渡窗）也继续，等主面板出现
+      log(opts.logger, 'QQ 持续检测第 ' + ticks + ' 次：状态 ' + (qq.state || 'unknown') + '，继续等待');
+    }
+    const timedOut = !stopped && !procGone;
+    if (timedOut) log(opts.logger, 'QQ 持续检测达到 5 分钟上限，停止（QQ 仍未进主面板）');
+    return { ok: true, minimized: false, ticks, stopped: stopped || procGone, timeout: timedOut };
+  } finally {
+    qqWatchStop = null;
+  }
+}
+
+function stopWatchQQ() {
+  if (qqWatchStop) {
+    qqWatchStop();
+    qqWatchStop = null;
+  }
+}
+
+module.exports = { runOnce, watchQQ, stopWatchQQ };

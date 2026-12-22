@@ -3,48 +3,54 @@
 // 应用内通知中心：统一收录应用发出的通知，持久化未读状态与上次软件检测时间。
 // 纯本机存储，不联网。文件：userData/notifications.json
 
-const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
 const logger = require('./logger');
+const { atomicWriteJson, readJsonSafe } = require('./json-store');
 
 const MAX_ITEMS = 300; // 最多保留最近 300 条，避免无限增长
+const STORE_VERSION = 1;
 
 function storeFile() {
   return path.join(app.getPath('userData'), 'notifications.json');
 }
 
 function empty() {
-  return { items: [], lastSoftwareCheckAt: 0, bootBaselineAt: 0 };
+  return { items: [], lastSoftwareCheckAt: 0, bootBaselineAt: 0, version: STORE_VERSION };
+}
+
+// 一次性迁移：历史版本给「立即测试」这类纯信息通知误带了跳转 payload，
+// 点开会拉起主窗盖住用户。纳入 version 钩子后存量数据只清理一次。
+function migrate(data) {
+  for (const item of data.items || []) {
+    if (item && typeof item.title === 'string' && item.title.indexOf('立即测试') === 0 && item.payload && item.payload.action) {
+      item.payload = null;
+    }
+  }
+  return data;
 }
 
 function read() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(storeFile(), 'utf8'));
-    return {
-      items: Array.isArray(raw.items) ? raw.items : [],
-      lastSoftwareCheckAt: Number(raw.lastSoftwareCheckAt) || 0,
-      bootBaselineAt: Number(raw.bootBaselineAt) || 0
-    };
-  } catch (e) {
-    return empty();
-  }
+  const raw = readJsonSafe(storeFile(), empty(), {
+    version: STORE_VERSION,
+    label: '[通知中心]',
+    migrate
+  });
+  return {
+    items: Array.isArray(raw.items) ? raw.items : [],
+    lastSoftwareCheckAt: Number(raw.lastSoftwareCheckAt) || 0,
+    bootBaselineAt: Number(raw.bootBaselineAt) || 0
+  };
 }
 
 function write(data) {
-  try {
-    fs.mkdirSync(path.dirname(storeFile()), { recursive: true });
-    const items = Array.isArray(data.items) ? data.items.slice(-MAX_ITEMS) : [];
-    fs.writeFileSync(storeFile(), JSON.stringify({
-      items,
-      lastSoftwareCheckAt: Number(data.lastSoftwareCheckAt) || 0,
-      bootBaselineAt: Number(data.bootBaselineAt) || 0
-    }, null, 2), 'utf8');
-    return true;
-  } catch (e) {
-    logger.warn('[通知中心] 写入失败:', e.message);
-    return false;
-  }
+  const items = Array.isArray(data.items) ? data.items.slice(-MAX_ITEMS) : [];
+  return atomicWriteJson(storeFile(), {
+    items,
+    lastSoftwareCheckAt: Number(data.lastSoftwareCheckAt) || 0,
+    bootBaselineAt: Number(data.bootBaselineAt) || 0,
+    version: STORE_VERSION
+  });
 }
 
 // 新增一条通知。opts: { type, title, body, payload, read, dedupe }

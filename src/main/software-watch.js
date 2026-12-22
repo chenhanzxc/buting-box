@@ -11,6 +11,7 @@ const { app, nativeImage } = require('electron');
 const logger = require('./logger');
 const tools = require('./tools');
 const { decodeWinOutput } = require('./win-encoding');
+const { atomicWriteJson, readJsonSafe } = require('./json-store');
 
 const UNINSTALL_KEYS = [
   'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
@@ -28,38 +29,41 @@ function isGarbled(s) {
   return String(s || '').includes('\uFFFD');
 }
 
+// 一次性迁移：清掉旧版本按 UTF-8 误读留下的 GBK 乱码软件名。纳入 version 钩子后只跑一次。
+function migrateSnapshot(raw) {
+  const names = Array.isArray(raw.names) ? raw.names : [];
+  const ignored = Array.isArray(raw.ignored) ? raw.ignored : [];
+  raw.names = names.filter((n) => !isGarbled(n));
+  raw.ignored = ignored.filter((n) => !isGarbled(n));
+  return raw;
+}
+
 function readSnapshot() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(snapshotFile(), 'utf8'));
-    const names = Array.isArray(raw.names) ? raw.names : [];
-    const ignored = Array.isArray(raw.ignored) ? raw.ignored : [];
-    const cleanNames = names.filter((n) => !isGarbled(n));
-    const cleanIgnored = ignored.filter((n) => !isGarbled(n));
-    const snap = { names: cleanNames, ignored: cleanIgnored, initialized: !!raw.initialized };
-    // 发现乱码就立即写回，一次性把历史垃圾从快照里清掉
-    if (cleanNames.length !== names.length || cleanIgnored.length !== ignored.length) {
-      writeSnapshot(snap);
-    }
-    return snap;
-  } catch (e) {
-    return { names: [], ignored: [], initialized: false };
+  const raw = readJsonSafe(snapshotFile(), { names: [], ignored: [], initialized: false }, {
+    version: 1,
+    label: '[新装软件]',
+    migrate: migrateSnapshot
+  });
+  const names = Array.isArray(raw.names) ? raw.names : [];
+  const ignored = Array.isArray(raw.ignored) ? raw.ignored : [];
+  const cleanNames = names.filter((n) => !isGarbled(n));
+  const cleanIgnored = ignored.filter((n) => !isGarbled(n));
+  const snap = { names: cleanNames, ignored: cleanIgnored, initialized: !!raw.initialized };
+  // 兜底：发现乱码仍即时写回（version 迁移之外再防一层，避免旧数据绕过钩子）
+  if (cleanNames.length !== names.length || cleanIgnored.length !== ignored.length) {
+    writeSnapshot(snap);
   }
+  return snap;
 }
 
 function writeSnapshot(snap) {
-  try {
-    fs.mkdirSync(path.dirname(snapshotFile()), { recursive: true });
-    fs.writeFileSync(snapshotFile(), JSON.stringify({
-      initialized: !!snap.initialized,
-      updatedAt: Date.now(),
-      names: snap.names,
-      ignored: Array.isArray(snap.ignored) ? snap.ignored : []
-    }, null, 2), 'utf8');
-    return true;
-  } catch (e) {
-    logger.warn('[新装软件] 快照写入失败:', e.message);
-    return false;
-  }
+  return atomicWriteJson(snapshotFile(), {
+    initialized: !!snap.initialized,
+    updatedAt: Date.now(),
+    names: snap.names,
+    ignored: Array.isArray(snap.ignored) ? snap.ignored : [],
+    version: 1
+  });
 }
 
 // 用 reg query 读取注册表卸载项。返回 { key, name, version, icon, location, publisher }

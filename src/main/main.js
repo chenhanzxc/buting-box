@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, shell, nativeImag
 const config = require('./config');
 const store = require('./store');
 const logger = require('./logger');
+const { atomicWriteJson, readJsonSafe } = require('./json-store');
 const { Scheduler } = require('./scheduler');
 const qzone = require('./modules/qzone');
 const updater = require('./updater');
@@ -305,6 +306,18 @@ function isAutoStartLaunch() {
   return process.argv.includes('--autostart');
 }
 
+// 窗口 hide 久了再 show，后台节流会回收合成帧缓冲，直接显示会停在空白帧（白屏）。
+// invalidate 强制合成器重新出图；60ms 后补一帧，兜底首帧赶在合成器就绪前的情况。
+function repaintWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  try { win.webContents.invalidate(); } catch (e) { /* ignore */ }
+  setTimeout(() => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.invalidate(); } catch (e) { /* ignore */ }
+    }
+  }, 60);
+}
+
 function createWindow() {
   const startHidden = isAutoStartLaunch();
   win = new BrowserWindow({
@@ -320,9 +333,11 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
+  win.on('show', () => repaintWindow(win));
   if (startHidden) logger.info('[开机自启] 窗口已在后台启动，最小化到托盘');
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   screenshot.setMainWindow(win);
@@ -364,6 +379,7 @@ function showWindow() {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+  repaintWindow(win);
 }
 
 function openCalculator() {
@@ -371,6 +387,7 @@ function openCalculator() {
     if (calcWin.isMinimized()) calcWin.restore();
     calcWin.show();
     calcWin.focus();
+    repaintWindow(calcWin);
     return;
   }
   calcWin = new BrowserWindow({
@@ -380,18 +397,25 @@ function openCalculator() {
     minHeight: 560,
     title: '计算器',
     resizable: false,
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
   // 只移除计算器自己的菜单栏，主窗口的中文菜单栏保持不动
   if (process.platform !== 'darwin') calcWin.removeMenu();
   calcWin.setIcon(getIcon());
+  calcWin.on('show', () => repaintWindow(calcWin));
   calcWin.loadFile(path.join(__dirname, '..', 'renderer', 'calculator.html'));
   calcWin.webContents.on('did-finish-load', () => {
     if (calcWin && !calcWin.isDestroyed()) calcWin.webContents.send('theme:set', currentTheme);
+  });
+  // 页面真正可绘制时才显示，消除冷启动白底
+  calcWin.once('ready-to-show', () => {
+    if (calcWin && !calcWin.isDestroyed()) calcWin.show();
   });
   calcWin.on('closed', () => {
     calcWin = null;
@@ -528,6 +552,7 @@ async function openClipboardWindow() {
     clipWin.setSkipTaskbar(true);
     clipWin.setAlwaysOnTop(true, 'floating');
     clipWin.showInactive();
+    repaintWindow(clipWin);
     return;
   }
   const bounds = clipPanelBounds();
@@ -544,7 +569,8 @@ async function openClipboardWindow() {
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
   // 独立面板不需要主菜单；深色/浅色跟随主窗口主题
@@ -557,6 +583,7 @@ async function openClipboardWindow() {
     if (clipWin && !clipWin.isDestroyed()) {
       clipWin.webContents.send('theme:set', currentTheme);
       clipWin.showInactive();
+      repaintWindow(clipWin);
     }
   });
   // 始终吸附在屏幕右侧竖条，拖动后自动归位
@@ -570,8 +597,8 @@ async function openClipboardWindow() {
   // 最小化 / 隐藏后暂停面板刷新，后台不空转
   clipWin.on('minimize', () => { clipWin.setSkipTaskbar(true); unregisterClipboardEsc(); notifyClipboardPaused(true); });
   clipWin.on('hide', () => { unregisterClipboardEsc(); notifyClipboardPaused(true); });
-  clipWin.on('restore', () => { clipWin.setSkipTaskbar(true); registerClipboardEsc(); notifyClipboardPaused(false); });
-  clipWin.on('show', () => { registerClipboardEsc(); notifyClipboardPaused(false); });
+  clipWin.on('restore', () => { clipWin.setSkipTaskbar(true); registerClipboardEsc(); notifyClipboardPaused(false); repaintWindow(clipWin); });
+  clipWin.on('show', () => { registerClipboardEsc(); notifyClipboardPaused(false); repaintWindow(clipWin); });
   // 用户从面板切回别的输入框时，更新“粘贴目标”窗口
   clipWin.on('blur', () => rememberClipboardCaller());
   clipWin.on('closed', () => { unregisterClipboardEsc(); clipWin = null; notifyClipboardPaused(false); });
@@ -608,9 +635,9 @@ async function targetWindowIsElevated(hwnd) {
   }
 }
 
-// 点击历史记录：写回剪贴板 → 收起面板 → 焦点还给原窗口 → 直接粘贴
-async function pasteClipboardValue(id) {
-  const r = await clipboardHistory.writeById(id);
+// 写入剪贴板后的统一收尾：elevated 检测 → 收起面板 → 焦点还给原窗口 → 直接粘贴。
+// 历史记录与常用语共用，保证两者的粘贴行为完全一致。
+async function finishPaste(r) {
   if (!r.ok) return r;
 
   const elevated = await targetWindowIsElevated(clipboardFocusHwnd);
@@ -629,6 +656,16 @@ async function pasteClipboardValue(id) {
   await new Promise((resolve) => setTimeout(resolve, 120));
   await pasteToHwnd(clipboardFocusHwnd);
   return { ok: true, type: r.type };
+}
+
+// 点击历史记录：写回剪贴板 → 统一收尾（含直接粘贴）
+async function pasteClipboardValue(id) {
+  return finishPaste(await clipboardHistory.writeById(id));
+}
+
+// 点击常用语：写回剪贴板 + 次数 +1 → 统一收尾（含直接粘贴）
+async function pastePhraseValue(id) {
+  return finishPaste(await clipboardHistory.writePhraseById(id));
 }
 
 function createTray() {
@@ -867,11 +904,20 @@ function pushNotice(opts) {
   return r;
 }
 
-// 开机自动登录微信/QQ：启动时检测一次，只在开关打开时执行
+// 开机自动登录微信/QQ：启动时检测一次，只在开关打开时执行。
+// QQ 那一刻若还没进主面板（停在登录窗/过渡窗），runOnce 只发通知；这里补一轮持续检测，
+// 每 15 秒扫一次、最多 5 分钟，QQ 一进主面板就点 × 收进托盘，避免窗口一直开着。
 function runAutoLoginOnce() {
   return autoLogin.runOnce({
     logger,
     notify: (opts) => pushNotice(opts)
+  }).then((result) => {
+    const qq = result && result.qq;
+    if (qq && qq.state !== 'logged-in') {
+      logger.info('[自动登录] QQ 未进主面板（' + qq.state + '），启动持续检测');
+      autoLogin.watchQQ({ logger }).catch((e) => logger.warn('[自动登录] QQ 持续检测异常:', e.message));
+    }
+    return result;
   }).catch((e) => logger.warn('[自动登录] 执行异常:', e.message));
 }
 
@@ -905,6 +951,7 @@ function openNotificationWindow() {
     notifWin.show();
     notifWin.focus();
     notifWin.webContents.send('notif:refresh');
+    repaintWindow(notifWin);
     return;
   }
   notifWin = new BrowserWindow({
@@ -914,17 +961,23 @@ function openNotificationWindow() {
     minHeight: 420,
     title: '消息中心',
     resizable: true,
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
   if (process.platform !== 'darwin') notifWin.removeMenu();
   notifWin.setIcon(getIcon());
+  notifWin.on('show', () => repaintWindow(notifWin));
   notifWin.loadFile(path.join(__dirname, '..', 'renderer', 'notifications.html'));
   notifWin.webContents.on('did-finish-load', () => {
     if (notifWin && !notifWin.isDestroyed()) notifWin.webContents.send('theme:set', currentTheme);
+  });
+  notifWin.once('ready-to-show', () => {
+    if (notifWin && !notifWin.isDestroyed()) notifWin.show();
   });
   notifWin.on('closed', () => { notifWin = null; });
 }
@@ -1046,20 +1099,11 @@ function getEnvGuideFile() {
 }
 
 function readEnvGuide() {
-  try {
-    return JSON.parse(fs.readFileSync(getEnvGuideFile(), 'utf8'));
-  } catch (e) {
-    return {};
-  }
+  return readJsonSafe(getEnvGuideFile(), {}, { label: '环境引导' });
 }
 
 function writeEnvGuide(state) {
-  try {
-    fs.mkdirSync(path.dirname(getEnvGuideFile()), { recursive: true });
-    fs.writeFileSync(getEnvGuideFile(), JSON.stringify(state, null, 2), 'utf8');
-  } catch (e) {
-    logger.warn('写入环境引导状态失败:', e.message);
-  }
+  atomicWriteJson(getEnvGuideFile(), state);
 }
 
 async function startupEnvGuide() {
@@ -1231,6 +1275,7 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   try { globalShortcut.unregisterAll(); } catch (e) { /* ignore */ }
+  try { autoLogin.stopWatchQQ(); } catch (e) { /* ignore */ }
   if (focusHelper && !focusHelper.killed) {
     try { focusHelper.stdin.write('quit\n'); } catch (e) { /* ignore */ }
     focusHelper.kill();
@@ -1300,6 +1345,7 @@ ipcMain.on('notif:action', (_e, payload) => {
   }
 });
 ipcMain.handle('clipboard:paste', (_e, id) => pasteClipboardValue(id));
+ipcMain.handle('phrase:paste', (_e, id) => pastePhraseValue(id));
 ipcMain.on('shortcuts:recording', (_e, value) => setShortcutRecording(value));
 ipcMain.on('clipboard:minimize', () => {
   if (!clipWin || clipWin.isDestroyed()) return;
