@@ -9,7 +9,7 @@
 <p>个人桌面工具箱（Windows x64，Electron）。托盘常驻、本地运行，所有用户数据只保存在本机。</p>
 
 <p>
-  <a href="https://github.com/chenhanzxc/buting-box/releases/latest"><img src="https://img.shields.io/badge/version-0.2.6-4f46e5?style=flat-square" alt="version 0.2.6"></a>
+  <a href="https://github.com/chenhanzxc/buting-box/releases/latest"><img src="https://img.shields.io/badge/version-0.2.7-4f46e5?style=flat-square" alt="version 0.2.7"></a>
   <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&amp;logo=windows" alt="Windows 10/11 x64"></a>
   <a href="#数据与隐私"><img src="https://img.shields.io/badge/local--first-yes-2e7d32?style=flat-square" alt="local first"></a>
   <a href="https://chenhanzxc.github.io/buting-box/"><img src="https://img.shields.io/badge/Pages-online-4f46e5?style=flat-square" alt="GitHub Pages online"></a>

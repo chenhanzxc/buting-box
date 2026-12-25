@@ -75,8 +75,10 @@ def client_running():
         return False
 
 
-def marker_path():
-    return LOG_DIR / ("sent-%s.marker" % datetime.now().strftime("%Y-%m-%d"))
+def marker_path(day=None):
+    # 12-23 修复：归属「任务触发当天」，随机延时+发送跨零点后不占第二天名额
+    target_day = day or datetime.now().strftime("%Y-%m-%d")
+    return LOG_DIR / ("sent-%s.marker" % target_day)
 
 
 def browsers_root():
@@ -153,6 +155,7 @@ def resolve_profile(settings):
 
 def main():
     log("==== 兜底任务触发 ====")
+    target_day = datetime.now().strftime("%Y-%m-%d")
     settings = load_settings()
     if not settings.get("enabled"):
         log("定时发送已关闭，跳过")
@@ -162,7 +165,7 @@ def main():
         log("客户端正在运行，由客户端调度器负责，跳过")
         return 0
 
-    marker = marker_path()
+    marker = marker_path(target_day)
     if marker.exists():
         log("今日已发送（%s），跳过" % marker.name)
         return 0

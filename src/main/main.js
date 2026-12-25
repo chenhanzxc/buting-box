@@ -138,8 +138,20 @@ function resolveTheme(settings) {
   return settings && settings.theme === 'dark' ? 'dark' : 'light';
 }
 
+// 主窗口去掉系统边框，标题栏由渲染层自绘（与侧栏/内容区无缝同色）。
+// 窗口底色跟 --bg 保持一致，避免冷启动或主题切换瞬间露出异色底。
+function windowBgFor(theme) {
+  return theme === 'dark' ? '#17181d' : '#f4f5f8';
+}
+
+function applyWindowBackground(theme) {
+  if (!win || win.isDestroyed()) return;
+  try { win.setBackgroundColor(windowBgFor(theme)); } catch (e) { /* ignore */ }
+}
+
 function broadcastTheme(theme) {
   currentTheme = theme;
+  applyWindowBackground(theme);
   for (const w of [win, calcWin, clipWin, notifWin, shutdownWin]) {
     if (w && !w.isDestroyed()) w.webContents.send('theme:set', theme);
   }
@@ -306,20 +318,64 @@ function isAutoStartLaunch() {
   return process.argv.includes('--autostart');
 }
 
-// 窗口 hide 久了再 show，后台节流会回收合成帧缓冲，直接显示会停在空白帧（白屏）。
-// invalidate 强制合成器重新出图；60ms 后补一帧，兜底首帧赶在合成器就绪前的情况。
+// 窗口 hide 久了再 show，后台节流 + GPU 全禁会回收合成帧缓冲，直接显示会停在空白帧（白屏）。
+// 三层递进：① invalidate + 渲染进程真实改样式产出新帧；② 70ms 补帧并强制合成器出一帧位图；
+// ③ 若渲染进程 500ms 内无回执，说明页面未响应重绘，尺寸抖动强制 DWM 重建，仍无果则重载。
+const repaintStates = new WeakMap();
 function repaintWindow(win) {
   if (!win || win.isDestroyed()) return;
-  try { win.webContents.invalidate(); } catch (e) { /* ignore */ }
-  setTimeout(() => {
-    if (win && !win.isDestroyed()) {
-      try { win.webContents.invalidate(); } catch (e) { /* ignore */ }
-    }
-  }, 60);
+  const state = repaintStates.get(win) || { ok: false, lastAt: 0, timer: null, fallbackTimer: null };
+  const now = Date.now();
+  if (now - state.lastAt < 120) return; // show 事件与 showWindow() 会连着触发，避免重复重绘
+  state.lastAt = now;
+  state.ok = false;
+  clearTimeout(state.timer);
+  clearTimeout(state.fallbackTimer);
+  repaintStates.set(win, state);
+
+  const wc = win.webContents;
+  try { wc.invalidate(); } catch (e) { /* ignore */ }
+  try { wc.send('window:repaint'); } catch (e) { /* ignore */ }
+
+  state.timer = setTimeout(() => {
+    if (!win || win.isDestroyed()) return;
+    try {
+      wc.invalidate();
+      // capturePage 会强制合成器产出并拷贝一帧，兜底 DWM 仍持着旧空白缓冲的情况
+      const p = wc.capturePage();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) { /* ignore */ }
+  }, 70);
+
+  state.fallbackTimer = setTimeout(() => {
+    if (!win || win.isDestroyed() || state.ok) return;
+    logger.warn('[重绘] 窗口未返回重绘回执，尝试尺寸抖动强制刷新');
+    try {
+      const [width, height] = win.getContentSize();
+      win.setContentSize(width + 1, height);
+      setTimeout(() => {
+        if (!win || win.isDestroyed()) return;
+        try { win.setContentSize(width, height); } catch (e) { /* ignore */ }
+        setTimeout(() => {
+          if (!win || win.isDestroyed() || state.ok) return;
+          logger.warn('[重绘] 尺寸抖动后仍无回执，重载页面恢复显示');
+          try { wc.reload(); } catch (e) { /* ignore */ }
+        }, 300);
+      }, 80);
+    } catch (e) { /* ignore */ }
+  }, 500);
 }
+
+ipcMain.on('window:repainted', (event) => {
+  const target = BrowserWindow.fromWebContents(event.sender);
+  if (!target) return;
+  const state = repaintStates.get(target);
+  if (state) state.ok = true;
+});
 
 function createWindow() {
   const startHidden = isAutoStartLaunch();
+  const bg = windowBgFor(resolveTheme(store.load()));
   win = new BrowserWindow({
     // 2026-12-04：默认尺寸按用户当前调整的窗口大小固定
     width: 1152,
@@ -329,6 +385,12 @@ function createWindow() {
     minHeight: 560,
     title: '不停、百宝箱',
     icon: path.join(__dirname, '..', '..', 'build', 'icon.ico'),
+    // 隐藏原生标题栏且关闭 thickFrame：Windows 默认会给带厚边框的窗口画 1px DWM 边框，
+    // 浅色系统主题下就是那圈突兀白边，backgroundColor / setAccentColor 都改不了它；
+    // 关掉厚边框后由页面自绘 32px 标题栏，边缘拖拽缩放由 titlebar.js 补回。
+    titleBarStyle: 'hidden',
+    thickFrame: false,
+    backgroundColor: bg,
     show: !startHidden,
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
@@ -337,6 +399,17 @@ function createWindow() {
       backgroundThrottling: false
     }
   });
+  // 隐藏 Windows 系统窗口按钮（标题栏完全由页面自绘，避免两套按钮重叠）
+  try { if (typeof win.setWindowButtonVisibility === 'function') win.setWindowButtonVisibility(false); } catch (e) { /* ignore */ }
+  // 冷启动 HWND 刚建好时补一次底色与边框色，避免首帧露出系统默认白底/白边
+  for (const delay of [300, 1200]) {
+    setTimeout(() => {
+      applyWindowBackground(resolveTheme(store.load()));
+      try { if (typeof win.setWindowButtonVisibility === 'function') win.setWindowButtonVisibility(false); } catch (e) { /* ignore */ }
+    }, delay);
+  }
+  win.on('maximize', () => { if (win && !win.isDestroyed()) win.webContents.send('window:maximized', true); });
+  win.on('unmaximize', () => { if (win && !win.isDestroyed()) win.webContents.send('window:maximized', false); });
   win.on('show', () => repaintWindow(win));
   if (startHidden) logger.info('[开机自启] 窗口已在后台启动，最小化到托盘');
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
@@ -362,7 +435,8 @@ function fitMainWindowToSidebar(sidebarHeight) {
   const chromeH = Math.max(0, win.getBounds().height - current); // 标题栏等外框高度
   const maxH = Math.max(minH, work.height - chromeH - 4);
   const value = Number(sidebarHeight);
-  const target = Number.isFinite(value) ? Math.max(minH, Math.min(Math.round(value), maxH)) : minH;
+  // 页面内自绘标题栏占 32px，窗口内容高度要把这部分算进去
+  const target = Number.isFinite(value) ? Math.max(minH, Math.min(Math.round(value) + 32, maxH)) : minH;
   if (Math.abs(current - target) < 2) return;
   win.setContentSize(width, target);
   const bounds = win.getBounds();
@@ -684,18 +758,66 @@ function createTray() {
   tray.on('double-click', showWindow);
 }
 
-function getSentMarkerPath() {
-  return path.join(app.getPath('userData'), 'logs', `sent-${new Date().toLocaleDateString('sv-SE')}.marker`);
+// 12-23 修复：marker 归属「任务触发当天」而非「完成当天」。
+// 12-21 23:59 触发、12-22 00:00:01 成功后旧逻辑按完成时刻写下
+// sent-2026-12-22.marker，占掉 12-22 名额，导致第二天 23:51 被去重静默跳过。
+function getSentMarkerPath(targetDate) {
+  const day = targetDate || new Date().toLocaleDateString('sv-SE');
+  return path.join(app.getPath('userData'), 'logs', `sent-${day}.marker`);
 }
 
-function markSentToday() {
+function markSentToday(targetDate) {
   try {
-    const marker = getSentMarkerPath();
+    const marker = getSentMarkerPath(targetDate);
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, new Date().toLocaleString('zh-CN', { hour12: false }), 'utf8');
   } catch (e) {
     logger.warn('写入发送标记失败:', e.message);
   }
+}
+
+// 12-25：明确失败后自动补发一次（20 分钟后），避免一次偶发崩溃就整天漏发。
+// 只补「退出码 1 且未确认发表」；待确认(2)、需扫码的登录态失效、手动触发一律不补，
+// 防止重复发说说或反复弹无效失败通知。补发沿用原触发日，跨零点也不会占次日名额。
+const RETRY_DELAY_MS = 20 * 60 * 1000;
+let retryTimer = null;
+let retryTargetDate = '';
+const retriedDates = new Set();
+
+function clearRetryTimer() {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  retryTargetDate = '';
+}
+
+function scheduleRetry(targetDate) {
+  if (retryTimer || retriedDates.has(targetDate)) return false;
+  const deadline = new Date(`${targetDate}T00:30:00`);
+  deadline.setDate(deadline.getDate() + 1);
+  const fireAt = Date.now() + RETRY_DELAY_MS;
+  if (fireAt > deadline.getTime()) {
+    logger.info('[失败补发] 已过次日 00:30，不再安排补发:', targetDate);
+    return false;
+  }
+  retriedDates.add(targetDate);
+  retryTargetDate = targetDate;
+  retryTimer = setTimeout(() => {
+    const day = retryTargetDate;
+    retryTimer = null;
+    retryTargetDate = '';
+    const s = store.load();
+    if (!s.enabled || fs.existsSync(getSentMarkerPath(day))) {
+      logger.info('[失败补发] 条件已变化（定时关闭或已有标记），跳过补发:', day);
+      return;
+    }
+    logger.info('[失败补发] 20 分钟后自动补发一次:', day);
+    runTask(false, { targetDate: day, isRetry: true });
+  }, RETRY_DELAY_MS);
+  if (retryTimer.unref) retryTimer.unref();
+  logger.info(`[失败补发] 已安排 ${new Date(fireAt).toLocaleString('zh-CN', { hour12: false })} 自动补发一次（归属 ${targetDate}）`);
+  return true;
 }
 
 // QQ 机器人推送发说说结果：只在开关开启且已完成握手时发送，失败写入通知中心与日志，绝不影响发说说主流程。
@@ -727,7 +849,9 @@ function parseSelfCheck(stdout = '') {
     key: pick('SELFCHECK_IMAGE_KEY'),
     source: pick('SELFCHECK_IMAGE_SOURCE'),
     duplicate: pick('SELFCHECK_DUPLICATE') === '1',
-    hasImage: pick('SELFCHECK_HAS_IMAGE') === '1'
+    hasImage: pick('SELFCHECK_HAS_IMAGE') === '1',
+    // 12-22：取到图片文件 ≠ 上传成功；脚本在 attach_image 全部范围失败时打印此标记
+    imageAttachFailed: /(^|\r?\n)POST_IMAGE_ATTACH_FAILED=1\s*(\r?\n|$)/.test(stdout)
   };
 }
 
@@ -753,6 +877,7 @@ async function runSelfCheck() {
     if (settings.withImage) {
       if (!mark.hasImage) problems.push('未取到配图（可能图源不可用）');
       else if (mark.duplicate) problems.push(`配图重复：标识 ${mark.key || '(未知)'} 已用过`);
+      if (mark.imageAttachFailed) problems.push('配图上传失败，演练中未能给说说附上图片');
     }
     if (problems.length === 0) {
       logger.info(`[自检] 正常（配图标识 ${mark.key || '无'}，来源 ${mark.source || '无'}）`);
@@ -771,29 +896,66 @@ async function runSelfCheck() {
   }
 }
 
-async function runTask(manual) {
+async function runTask(manual, opts = {}) {
   const settings = store.load();
+  // 目标日期取「任务触发时刻」，跨零点完成后仍归属触发当天，不占第二天名额
+  const targetDate = opts.targetDate || new Date().toLocaleDateString('sv-SE');
+  const isRetry = !!opts.isRetry;
   if (!manual && !settings.enabled) {
     logger.info('任务已关闭，跳过本次发送');
     return { ok: false, reason: '任务已关闭' };
   }
-  // 定时触发时若兜底任务今天已补发，跳过，避免同一天发两条
-  if (!manual && fs.existsSync(getSentMarkerPath())) {
-    logger.info('[兜底去重] 今日已由兜底任务发送，跳过客户端定时发送');
-    return { ok: true, reason: '今日已发送（兜底任务）', skipped: true };
+  // 定时触发时若今天已有发送标记，跳过，避免同一天发两条
+  const markerFile = getSentMarkerPath(targetDate);
+  if (!manual && fs.existsSync(markerFile)) {
+    let markerAt = '';
+    try { markerAt = fs.readFileSync(markerFile, 'utf8').trim(); } catch (e) {}
+    // marker 内容为 zh-CN 时间「YYYY/M/D HH:mm:ss」；跨零点完成的内容日期与目标日期相同，
+    // 但时间落在凌晨（<6 点），而兜底/手动发送不会在凌晨写入。
+    const mt = /^(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):/.exec(markerAt);
+    const markerDay = mt ? `${mt[1]}-${String(mt[2]).padStart(2, '0')}-${String(mt[3]).padStart(2, '0')}` : '';
+    const markerHour = mt ? parseInt(mt[4], 10) : -1;
+    const crossMidnight = (markerDay && markerDay < targetDate) || (markerDay === targetDate && markerHour >= 0 && markerHour < 6);
+    const source = crossMidnight ? '前一日定时发送跨零点完成' : '当日已有发送标记（兜底/手动/定时）';
+    const reason = `今日已发送（${source}：${markerAt || '时间未知'}）`;
+    logger.info(`[发送去重] ${reason}，跳过客户端定时发送`);
+    // 静默留痕：只记消息中心、不亮未读角标、不弹系统通知，避免「什么都没发生」无从查证
+    pushNotice({
+      type: 'qzone',
+      title: '定时说说已跳过',
+      body: `检测到 ${targetDate} 的发送标记（${markerAt || '时间未知'}，来源：${source}），本次未重复发送。`,
+      read: true
+    });
+    return { ok: true, reason, skipped: true };
   }
-  logger.info(manual ? '手动触发说说任务' : '定时触发说说任务');
+  logger.info(isRetry ? '失败补发说说任务' : (manual ? '手动触发说说任务' : '定时触发说说任务'));
   const result = await qzone.send(settings, manual ? 'manual' : 'scheduled');
-  if (result.ok) markSentToday();
-  lastResult = { ...result, at: new Date().toLocaleString('zh-CN', { hour12: false }), manual: !!manual };
+  if (result.ok) {
+    markSentToday(targetDate);
+    clearRetryTimer();
+  }
+  lastResult = { ...result, at: new Date().toLocaleString('zh-CN', { hour12: false }), manual: !!manual, retry: isRetry };
   if (win) win.webContents.send('task:result', lastResult);
+  // 明确失败（退出码 1）且非登录态失效时，安排 20 分钟后自动补发一次
+  const retryScheduled = !manual && !isRetry && !result.ok && !result.pending && !result.loginExpired
+    ? scheduleRetry(targetDate)
+    : false;
   {
     // 三态：真成功 / 待确认（点了发表但没核实到新说说）/ 明确失败。
     // 待确认绝不能报「已发送」，否则又是一次假成功——必须明确提示去空间核对。
-    const title = result.ok ? '说说已发送' : result.pending ? '说说发送待确认' : '说说发送失败';
-    const body = result.ok ? settings.message : (result.reason || '未知原因');
-    // 消息中心只记非成功：成功结果用户能从桌面通知/QQ 推送/面板「上次结果」看到，不再亮铃铛角标
-    if (!result.ok) pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
+    // 12-22：配图全部范围失败会静默降级纯文字却仍返回退出码 0，必须显式提醒用户，
+    // 否则只有翻空间动态才发现没图。不自动重发，避免重复说说。
+    const imageDegraded = result.ok && /(^|\r?\n)POST_IMAGE_ATTACH_FAILED=1\s*(\r?\n|$)/.test(result.stdout || '');
+    const title = result.ok
+      ? (imageDegraded ? '说说已发送（未配图）' : (isRetry ? '说说补发成功' : '说说已发送'))
+      : result.pending ? '说说发送待确认' : (isRetry ? '说说补发失败' : '说说发送失败');
+    let body = result.ok
+      ? (imageDegraded ? `配图上传失败，本次仅发出文字：${settings.message || '早睡身体好'}` : settings.message)
+      : (result.reason || '未知原因');
+    if (retryScheduled) body += '；将于 20 分钟后自动补发一次';
+    if (imageDegraded) logger.warn('[发说说] 配图上传失败，本次仅发文字，已推送提醒');
+    // 消息中心只记非成功或配图降级：正常成功用户能从桌面通知/面板「上次结果」看到，不再亮铃铛角标
+    if (!result.ok || imageDegraded) pushNotice({ type: 'qzone', title, body, payload: { action: 'go', tab: 'qzone' } });
     if (settings.notifyOnSend) new Notification({ title, body }).show();
     // QQ 机器人推送：只转发发说说结果，失败不影响主流程
     if (settings.qqBotPush) {
@@ -1302,6 +1464,68 @@ ipcMain.handle('capture:save-options', (_e, payload) => {
 });
 
 ipcMain.on('window:fit-height', (_e, height) => fitMainWindowToSidebar(height));
+
+// 主窗口自绘标题栏：拖拽、双击最大化、按钮、系统菜单与边缘贴靠
+ipcMain.handle('window:get-state', () => {
+  if (!win || win.isDestroyed()) return null;
+  const display = screen.getDisplayMatching(win.getBounds()) || screen.getPrimaryDisplay();
+  return {
+    maximized: win.isMaximized(),
+    position: win.getPosition(),
+    size: win.getSize(),
+    workArea: display.workArea
+  };
+});
+ipcMain.on('window:set-position', (_e, x, y) => {
+  if (!win || win.isDestroyed() || win.isMaximized()) return;
+  try { win.setPosition(Math.round(x), Math.round(y)); } catch (e) { /* ignore */ }
+});
+// thickFrame:false 下系统不再提供边缘缩放，由渲染层 6px 热区通过此通道补回
+ipcMain.on('window:resize-bounds', (_e, bounds) => {
+  if (!win || win.isDestroyed() || win.isMaximized() || !bounds) return;
+  const [minW, minH] = win.getMinimumSize();
+  const width = Math.max(minW, Math.round(bounds.width));
+  const height = Math.max(minH, Math.round(bounds.height));
+  const x = Math.round(bounds.x);
+  const y = Math.round(bounds.y);
+  try { win.setBounds({ x, y, width, height }); } catch (e) { /* ignore */ }
+});
+ipcMain.on('window:drag-end', () => {
+  if (!win || win.isDestroyed() || win.isMaximized()) return;
+  const display = screen.getDisplayMatching(win.getBounds()) || screen.getPrimaryDisplay();
+  const work = display.workArea;
+  const b = win.getBounds();
+  // 顶部贴靠最大化
+  if (b.y <= work.y + 4) { win.maximize(); return; }
+  // 左右半屏贴靠
+  if (b.x <= work.x + 4) {
+    win.setBounds({ x: work.x, y: work.y, width: Math.floor(work.width / 2), height: work.height });
+  } else if (b.x + b.width >= work.x + work.width - 4) {
+    const half = Math.floor(work.width / 2);
+    win.setBounds({ x: work.x + half, y: work.y, width: work.width - half, height: work.height });
+  }
+});
+ipcMain.on('window:toggle-maximize', () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMaximized()) win.unmaximize(); else win.maximize();
+});
+ipcMain.on('window:minimize', () => {
+  if (win && !win.isDestroyed()) win.minimize();
+});
+ipcMain.on('window:close', () => {
+  if (win && !win.isDestroyed()) win.close();
+});
+ipcMain.on('window:menu', () => {
+  if (!win || win.isDestroyed()) return;
+  const maximized = win.isMaximized();
+  Menu.buildFromTemplate([
+    { label: maximized ? '还原' : '最大化', click: () => win.isMaximized() ? win.unmaximize() : win.maximize() },
+    { label: '最小化', click: () => win.minimize() },
+    { type: 'separator' },
+    { label: '关闭', click: () => win.close() }
+  ]).popup({ window: win });
+});
+
 ipcMain.on('calculator:open', () => openCalculator());
 ipcMain.on('clipboard:open', () => openClipboardWindow());
 // 消息中心

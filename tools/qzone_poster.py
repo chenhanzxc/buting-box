@@ -82,9 +82,28 @@ POST_VERIFY_SECONDS = 90  # 发表后核验动态的最长等待；超时无新�
 IMAGE_FETCH_RETRIES = 3  # 必应接口/图片下载偶发 5xx（如 567）时的重试次数，避免轻易降级纯文字
 IMAGE_FETCH_RETRY_DELAY = 2  # 重试间隔基数（秒），递增：第2次等2s、第3次等4s
 IMAGE_UPLOAD_SELECTOR = "#qz_app_imageReader_1, input[type=file]"
+# 12-22 本机实测：QQ 空间新版上传控件异步挂载耗时约 17 秒（不点任何按钮），
+# 8000ms 等待会偶发超时→降级纯文字。放宽到 25000ms 留出余量；控件一出现就立即返回，
+# 快的场次不会多等。注意：只可放宽，不可缩短（历史多次缩短到 1500/4000ms 均翻车）。
+IMAGE_UPLOAD_WAIT_MS = 25000
 # 单实例锁文件：与 profile 同侧的日志目录下，防止两个发布进程抢同一浏览器配置目录。
 # 用 Windows 文件独占锁，进程退出（含被强杀）时由系统自动释放，不会留陈旧锁。
 LOCK_FILE = LOG_FILE.parent / "qzone_poster.lock"
+# 12-25：单轮发布的失败分类标志（进程内，不落盘），供 post() 决定是否重开浏览器再试 1 轮。
+#   browser_crash = 浏览器/页面/上下文被意外关闭（尚未走到发表，重开可救）
+#   login_expired = QQ 空间登录态被服务端判失效，需用户扫码（重开救不了，不重试）
+_POST_FLAGS = {"browser_crash": False, "login_expired": False}
+
+
+def _is_browser_crash(exc) -> bool:
+    """判定是否为浏览器进程/页面意外关闭（Playwright TargetClosed 等）。"""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(k in text for k in (
+        "targetclosed", "target closed", "browser has been closed",
+        "frame was detached", "connection closed", "page closed",
+    ))
+
+
 # 登录 cookie 快照：与日志同目录（userData/logs，覆盖安装不会清空）。
 # QQ 空间的关键 cookie（uin/skey）有时是会话级，Playwright 关闭浏览器时不落盘，
 # 导致「登录引导说成功、下次打开又未登录」。这里显式存一份，下次启动注入回去。
@@ -94,7 +113,7 @@ COOKIE_SNAPSHOT = LOG_FILE.parent / "qzone_cookies.json"
 # 缓存永远从 None 开始，每次都白撞 editor/main 两个错误范围各 8 秒超时才到 old_frame。
 # 这里持久化到文件，下次启动读入，直接命中上次成功的范围。
 UPLOAD_SCOPE_FILE = LOG_FILE.parent / "qzone_upload_scope.json"
-VALID_UPLOAD_SCOPES = ("editor", "main", "old_frame")
+VALID_UPLOAD_SCOPES = ("editor", "main", "mood_frame", "old_frame")
 
 
 def _acquire_instance_lock():
@@ -473,6 +492,7 @@ def ensure_login(page) -> bool:
     log.info("未登录，尝试点击 QQ 客户端头像快捷登录")
     frame = _login_frame(page)
     if frame is None:
+        _POST_FLAGS["login_expired"] = True
         log.warning("未找到登录 iframe")
         return False
     try:
@@ -484,6 +504,7 @@ def ensure_login(page) -> bool:
                 page.wait_for_timeout(1000)
                 count = avatars.count()
         if count == 0:
+            _POST_FLAGS["login_expired"] = True
             log.warning("登录页只提供扫码登录，没有可点击的客户端头像；请在百宝箱点『登录一次』用手机 QQ 扫码授权")
             return False
         avatars.first.click(timeout=10000)
@@ -623,6 +644,39 @@ def dump_page_diagnostics(page, tag):
         pass
 
 
+def _find_mood_frame(page):
+    """找出 mood_v6 说说应用 iframe（可能尚未挂载，返回 None）。"""
+    for fr in page.frames:
+        furl = fr.url or ""
+        if fr.name == "app_canvas_frame" or "mood_v6" in furl or "/mood/" in furl or "app=mood" in furl:
+            return fr
+    return None
+
+
+def _ensure_mood_frame(page, wait_seconds=8):
+    """上传控件在主文档找不到时，点「说说」入口触发 mood_v6 iframe 挂载并等待返回。"""
+    fr = _find_mood_frame(page)
+    if fr is not None:
+        return fr
+    try:
+        entries = page.get_by_text("说说", exact=True)
+        for i in range(min(entries.count(), 8)):
+            el = entries.nth(i)
+            if el.is_visible():
+                el.click(timeout=4000)
+                log.info("上传控件缺失，点击「说说」入口触发 mood 应用加载")
+                break
+    except Exception as exc:
+        log.warning("点击「说说」入口触发上传控件未成功: %s", exc)
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        page.wait_for_timeout(400)
+        fr = _find_mood_frame(page)
+        if fr is not None:
+            return fr
+    return None
+
+
 def _editor_scope(page):
     """返回编辑器所在的查找范围：主页 / mood_v6 iframe / 老版 app_canvas_frame。
 
@@ -681,15 +735,8 @@ def find_editor(page):
     # 这个 iframe 根本没挂载，必须先点「说说」入口它才会创建，然后内部
     # 异步渲染（先「正在加载中...」再出输入框）。诊断 dump 之所以能看到
     # iframe，正是因为它在失败后才跑、那时「点说说」已触发挂载。
-    def _find_mood_frame():
-        for fr in page.frames:
-            furl = fr.url or ""
-            if fr.name == "app_canvas_frame" or "mood_v6" in furl or "/mood/" in furl or "app=mood" in furl:
-                return fr
-        return None
-
     # 第一步：点「说说」入口，触发 mood iframe 挂载（若尚未挂载）。
-    if _find_mood_frame() is None:
+    if _find_mood_frame(page) is None:
         entries = page.get_by_text("说说", exact=True)
         clicked = False
         click_deadline = time.time() + 12
@@ -708,12 +755,12 @@ def find_editor(page):
                 page.wait_for_timeout(1000)
 
     # 第二步：轮询等待 iframe 挂载 + 内部输入框渲染完成。
-    mood_frame = _find_mood_frame()
+    mood_frame = _find_mood_frame(page)
     deadline = time.time() + 18
     while time.time() < deadline:
         if mood_frame is None:
             page.wait_for_timeout(500)
-            mood_frame = _find_mood_frame()
+            mood_frame = _find_mood_frame(page)
             continue
         try:
             if mood_frame.locator('#qz_poster_editor_v4_container, div.textarea.c_tx3[contenteditable="true"]').count() > 0:
@@ -1155,22 +1202,39 @@ def fill_editor(page, editor, content: str = CONTENT) -> None:
 def attach_image(page, image_path: Path) -> bool:
     """把临时图片上传到说说编辑框；主页/iframe 两种模式都尝试。
 
-    等待必须用 8000ms：QQ 空间上传控件是异步加载的，实测短等待（1500/4000）
-    会在控件出现前就超时，导致图片没传上、降级纯文字（09:07 和 12-15 10:08
-    两次演练翻车）。成功范围会在 editor/old_frame 之间摇摆，"记住上次范围"只
-    用来排序优先试探，绝不缩短等待。"""
+    等待至少 25000ms（12-22 放宽）：QQ 空间上传控件是异步加载的，实测慢时约 17 秒
+    才挂载；历史上短等待（1500/4000/8000）都曾超时→降级纯文字（09:07、12-15 10:08、
+    12-19、12-21、12-22 本机演练）。成功范围会在 editor/old_frame 之间摇摆，
+    "记住上次范围"只用来排序优先试探，绝不缩短等待。
+
+    12-22 修复偶发只发文字：find_editor 命中「主页内联输入框」时 _editor_scope
+    返回的就是 page 本身，旧代码 [("editor", page), ("main", page)] 实际是同一个
+    范围重试两遍，控件若不在主文档就必然双超时降级。现在候选按对象身份去重，
+    且第一轮失败后主动点「说说」触发 mood_v6 iframe 挂载，补一个真正不同的范围。
+    """
     scope = _editor_scope(page)
-    candidates = [("editor", scope), ("main", page)]
-    if _EDITOR_SCOPE.get("mode") != "frame" and page.locator("#app_canvas_frame").count() > 0:
-        candidates.append(("old_frame", page.frame_locator("#app_canvas_frame")))
+    candidates = []
+    seen = set()
+
+    def add_candidate(key, current, ident=None):
+        if current is None:
+            return
+        marker = ident if ident is not None else id(current)
+        if marker in seen:
+            return
+        seen.add(marker)
+        candidates.append((key, current))
+
+    add_candidate("editor", scope)
+    add_candidate("main", page)
     preferred = _UPLOAD_SCOPE.get("key")
     if preferred:
         candidates.sort(key=lambda x: x[0] != preferred)  # 上次成功的排最前（等待不缩短）
 
-    for key, current in candidates:
+    def try_upload(key, current):
         try:
             uploader = current.locator(IMAGE_UPLOAD_SELECTOR).first
-            uploader.wait_for(state="attached", timeout=8000)
+            uploader.wait_for(state="attached", timeout=IMAGE_UPLOAD_WAIT_MS)
             uploader.set_input_files(str(image_path), timeout=20000)
             log.info("图片已提交上传（范围=%s），等待 QQ 服务器返回", key)
             page.wait_for_timeout(1500)
@@ -1180,17 +1244,33 @@ def attach_image(page, image_path: Path) -> bool:
             except Exception:
                 pass
             count = preview.count()
+            save_upload_scope(key)
             if count > 0:
-                save_upload_scope(key)  # 记住成功的范围（落盘，跨进程生效）
                 log.info("图片上传成功，编辑器中已有 %d 张图", count)
                 return True
-            save_upload_scope(key)
             log.warning("图片已提交但未发现预览项，按上传成功处理")
             return True
         except Exception as exc:
             log.warning("图片上传尝试失败（范围=%s，换下一个）: %s", key, exc)
-            continue
+            return False
+
+    tried_mood = False
+    i = 0
+    while i < len(candidates):
+        key, current = candidates[i]
+        i += 1
+        if try_upload(key, current):
+            return True
+        # 去重后的真实范围全部失败：主动触发 mood_v6 iframe 挂载，补真正不同的候选
+        if not tried_mood and _EDITOR_SCOPE.get("mode") != "mood_frame":
+            tried_mood = True
+            mood = _ensure_mood_frame(page)
+            if mood is not None:
+                add_candidate("mood_frame", mood)
+            if page.locator("#app_canvas_frame").count() > 0:
+                add_candidate("old_frame", page.frame_locator("#app_canvas_frame"), "frame_locator:#app_canvas_frame")
     log.warning("所有范围都未能上传图片，本次改为纯文字发布")
+    print("POST_IMAGE_ATTACH_FAILED=1", flush=True)
     return False
 
 
@@ -1391,8 +1471,7 @@ def dry_run(with_image: bool = False) -> None:
         raise SystemExit(1)
 
 
-@single_instance
-def post(with_image: bool = True) -> None:
+def _post_once(with_image: bool = True) -> None:
     # 三态：ok=真成功、pending=待确认、都没中=明确失败。
     ok = False
     pending = False
@@ -1513,7 +1592,11 @@ def post(with_image: bool = True) -> None:
                     print("发布待确认")
 
             except Exception as exc:
-                log.exception("发布失败: %s", exc)
+                if _is_browser_crash(exc):
+                    _POST_FLAGS["browser_crash"] = True
+                    log.warning("浏览器/页面意外关闭（可重开重试）: %s", exc)
+                else:
+                    log.exception("发布失败: %s", exc)
                 if page is not None:
                     dump_page_diagnostics(page, "post-fail")
                     try:
@@ -1526,7 +1609,11 @@ def post(with_image: bool = True) -> None:
                 if context is not None:
                     context.close()
     except Exception as exc:
-        log.exception("发布失败（含浏览器启动）: %s", exc)
+        if _is_browser_crash(exc):
+            _POST_FLAGS["browser_crash"] = True
+            log.warning("浏览器意外关闭（含启动阶段，可重开重试）: %s", exc)
+        else:
+            log.exception("发布失败（含浏览器启动）: %s", exc)
         print(f"发布失败: {exc}")
     finally:
         if image_path is not None:
@@ -1544,6 +1631,33 @@ def post(with_image: bool = True) -> None:
     if pending:
         raise SystemExit(2)
     raise SystemExit(1)
+
+
+@single_instance
+def post(with_image: bool = True) -> None:
+    """发布入口；浏览器/页面意外关闭时重开再试 1 轮（仅限尚未确认发表的明确失败）。
+
+    12-25：另一台设备 23:48 定时发送在 ensure_login 期间抛 TargetClosedError，
+    浏览器被关后直接退出码 1、当晚不再补发。这里在单实例锁内重试一轮，
+    把偶发崩溃与整天漏发隔开；登录态失效（需扫码）不重试，改输出结构化标记给客户端。
+    """
+    for attempt in (1, 2):
+        _POST_FLAGS["browser_crash"] = False
+        _POST_FLAGS["login_expired"] = False
+        if attempt == 2:
+            log.warning("上一轮因浏览器意外关闭中断（尚未确认发表），重开浏览器重试第 2 轮")
+        try:
+            _post_once(with_image)
+            return
+        except SystemExit as exc:
+            failed = exc.code == 1
+            if _POST_FLAGS["login_expired"]:
+                print("QZONE_LOGIN_EXPIRED=1")
+            if failed and _POST_FLAGS["browser_crash"] and attempt == 1:
+                continue
+            if _POST_FLAGS["browser_crash"]:
+                print("POST_BROWSER_CRASH=1")
+            raise
 
 
 def post_random_delay(min_minutes: int = 1, max_minutes: int = 59, with_image: bool = True) -> None:

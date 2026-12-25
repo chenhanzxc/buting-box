@@ -672,6 +672,10 @@ function runCommand(settings, args, timeoutMs, label) {
       const pending = code === 2;
       const out = stdout.trim();
       const err = stderr.trim();
+      // 12-25：脚本在明确失败末尾输出结构化标记，供客户端区分「需扫码」与「浏览器意外关闭」
+      const hasMarker = (key) => new RegExp(`(^|\\r?\\n)${key}=1\\s*(\\r?\\n|$)`).test(out);
+      const loginExpired = hasMarker('QZONE_LOGIN_EXPIRED');
+      const browserCrash = hasMarker('POST_BROWSER_CRASH');
       logger[ok ? 'info' : 'warn'](`${label} 退出码 ${code}`, out, err);
       finish({
         ok,
@@ -679,9 +683,15 @@ function runCommand(settings, args, timeoutMs, label) {
         code,
         stdout: out,
         stderr: err,
+        loginExpired,
+        browserCrash,
         reason: ok ? '' : pending
           ? '已触发发送，但未能在空间核实到新说说，请打开 QQ 空间确认是否发表成功'
-          : `退出码 ${code}${err ? '：' + err.slice(0, 200) : out ? '：' + out.slice(0, 200) : ''}`
+          : loginExpired
+            ? 'QQ 空间登录态已失效，请在百宝箱 → 早睡说说点「登录一次」，用手机 QQ 扫码授权（只需一次，登录态会保存在本机）'
+            : browserCrash
+              ? '发说说时浏览器意外关闭，脚本重开重试后仍失败；请稍后重试或检查 QQ 空间登录态'
+              : `退出码 ${code}${err ? '：' + err.slice(0, 200) : out ? '：' + out.slice(0, 200) : ''}`
       });
     });
   });

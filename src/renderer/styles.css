@@ -2,6 +2,8 @@
 
 /* ============ 主题变量：默认浅色 ============ */
 :root {
+  --sidebar-width: 230px;
+  --titlebar-h: 32px;
   --bg: #f4f5f8;
   --sidebar: #ffffff;
   --surface: #ffffff;
@@ -71,15 +73,84 @@ body {
 }
 button, input, select, textarea { font-family: inherit; }
 
-.app { display: flex; height: 100vh; min-height: 0; overflow: hidden; position: relative; }
+.app { display: flex; flex-direction: column; height: 100vh; min-height: 0; overflow: hidden; position: relative; }
+.app-body { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+
+/* ---------- 自绘标题栏：与侧栏/内容区无缝同色 ---------- */
+.titlebar {
+  height: var(--titlebar-h);
+  flex: 0 0 var(--titlebar-h);
+  display: flex;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+.titlebar-left {
+  width: var(--sidebar-width);
+  flex: 0 0 var(--sidebar-width);
+  background: var(--sidebar);
+  border-right: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tb-logo {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  object-fit: cover;
+  box-shadow: 0 1px 4px rgba(0,0,0,.18);
+}
+.tb-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .2px;
+  flex: 0 0 auto;
+}
+.tb-version {
+  font-size: 11.5px;
+  color: var(--muted-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.titlebar-right {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-end;
+  background: var(--bg);
+}
+.titlebar-actions { display: flex; height: 100%; }
+.tb-btn {
+  width: 46px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.tb-btn:hover { background: var(--surface-2); color: var(--text); }
+.tb-btn.tb-close:hover { background: #e81123; color: #fff; }
+.tb-btn svg { width: 12px; height: 12px; display: block; }
 
 /* ---------- 侧边栏 ---------- */
 .sidebar {
-  width: 230px;
-  flex: 0 0 230px;
+  width: var(--sidebar-width);
+  flex: 0 0 var(--sidebar-width);
   background: var(--sidebar);
   border-right: 1px solid var(--border-soft);
-  padding: 28px 16px 20px;
+  padding: 14px 16px 20px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -87,15 +158,6 @@ button, input, select, textarea { font-family: inherit; }
   overflow-y: auto;
   transition: background .2s;
 }
-.brand { display: flex; align-items: center; gap: 12px; margin: 0 8px 40px; }
-.logo {
-  width: 46px; height: 46px; display: block; flex: 0 0 auto;
-  border-radius: 13px; object-fit: cover;
-  box-shadow: 0 4px 14px rgba(0,0,0,.22);
-}
-.brand h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .3px; }
-.brand p { margin: 5px 0 0; font-size: 11.5px; color: var(--muted-2); }
-
 .nav-label { font-size: 11px; color: var(--muted-2); text-transform: uppercase; letter-spacing: 1px; margin: 0 12px 10px; }
 .nav {
   display: flex; align-items: center; gap: 11px; width: 100%; text-align: left;
@@ -152,7 +214,7 @@ button, input, select, textarea { font-family: inherit; }
 
 /* ---------- 消息中心铃铛（D 实心强调，和「添加工具」同款主题色方块） ---------- */
 .notif-bell {
-  position: absolute; top: 24px; right: 26px; z-index: 20;
+  position: absolute; top: 46px; right: 26px; z-index: 20;
   width: 36px; height: 36px; border-radius: 9px; border: 1px solid var(--accent);
   background: var(--accent); color: var(--on-accent); cursor: pointer;
   display: flex; align-items: center; justify-content: center;
@@ -640,6 +702,7 @@ button.ghost.icon-only svg { display: block; width: 15px; height: 15px; flex: 0 
 }
 
 @media (max-width: 800px) {
+  :root { --sidebar-width: 168px; }
   .grid { grid-template-columns: 1fr; }
   .sidebar { width: 168px; flex-basis: 168px; }
   .content { padding: 20px; }

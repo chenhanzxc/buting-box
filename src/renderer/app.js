@@ -1286,7 +1286,9 @@ async function init() {
   const bootTheme = await window.box.getTheme();
   applyTheme(bootTheme || computeTheme(themeMode, themeTime), true);
   fillForms(settings);
-  $('ov-version').textContent = 'v' + (await window.box.getVersion());
+  const appVersion = 'v' + (await window.box.getVersion());
+  setText('version', appVersion);
+  $('ov-version').textContent = appVersion;
   refreshLogs();
 
   const last = await window.box.getLastResult();
