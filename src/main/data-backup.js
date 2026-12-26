@@ -415,12 +415,13 @@ function sanitizeClipboard() {
   }
 }
 
-// 发说说诊断日志里的 QQ 号（uin=数字 / user.qzone.qq.com/数字）对外分享前打码。
-// 只针对这两种明确模式，不误伤耗时、字节数、行号等正常数字，保留排查价值。
+// 发说说诊断日志里的 QQ 号（uin=数字 / user.qzone.qq.com/数字 / http://<uin>.qzone.qq.com）
+// 对外分享前打码。只针对这三种明确模式，不误伤耗时、字节数、行号等正常数字，保留排查价值。
 function maskLogUin(text) {
   return String(text || '')
+    .replace(/(https?:\/\/)(\d{5,})(\.qzone\.qq\.com)/gi, '$1<uin已脱敏>$3')
     .replace(/(user\.qzone\.qq\.com\/)(\d{5,})/gi, '$1<uin已脱敏>')
-    .replace(/(uin=)(\d{5,})/gi, '$1<uin已脱敏>');
+    .replace(/(uin\s*=\s*)(["']?)(\d{5,})/gi, '$1$2<uin已脱敏>');
 }
 
 function environmentInfo() {

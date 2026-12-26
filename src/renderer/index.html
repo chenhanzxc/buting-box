@@ -9,11 +9,7 @@
 <body>
   <div class="app">
     <header class="titlebar" id="titlebar">
-      <div class="titlebar-left">
-        <img class="tb-logo" src="logo.png" alt="">
-        <span class="tb-name">不停、百宝箱</span>
-        <span class="tb-version" id="version">v...</span>
-      </div>
+      <div class="titlebar-left"></div>
       <div class="titlebar-right">
         <div class="titlebar-actions">
           <button class="tb-btn" id="tb-min" title="最小化" aria-label="最小化"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6h9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
@@ -28,6 +24,13 @@
     </button>
     <div class="app-body">
     <aside class="sidebar">
+      <button class="brand" id="brand-home" type="button">
+        <img class="logo" src="logo.png" alt="不停、百宝箱">
+        <div>
+          <h1>不停、百宝箱</h1>
+          <p id="version">版本加载中...</p>
+        </div>
+      </button>
       <nav>
         <p class="nav-label">工作台</p>
         <button class="nav active" data-tab="overview"><span class="ico">◈</span>总览</button>

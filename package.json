@@ -1,6 +1,6 @@
 {
   "name": "buting-box",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "不停、百宝箱 - 个人客户端工具箱",
   "main": "src/main/main.js",
   "author": "不停",

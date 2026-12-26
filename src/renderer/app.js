@@ -1524,10 +1524,13 @@ async function init() {
     const copied = result.copied ? '已复制到剪贴板，可直接粘贴。' : '剪贴板不可用，图片已保存到文件。';
     box.textContent = `已保存：${result.file}\n尺寸：${result.width} × ${result.height}\n${copied}`;
   });
-  $('open-site').addEventListener('click', async () => {
+  const openHomepage = async () => {
     const homepage = await window.box.getHomepage();
-    window.box.openExternal(homepage);
-  });
+    const r = await window.box.openExternal(homepage);
+    if (r && !r.ok) toast('打开下载站失败：' + (r.reason || '未知原因'));
+  };
+  $('open-site').addEventListener('click', openHomepage);
+  $('brand-home').addEventListener('click', openHomepage);
 
   bindClipboardEvents();
   bindShortcutEvents();
